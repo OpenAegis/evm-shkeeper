@@ -67,11 +67,24 @@ git fetch upstream
 git merge upstream/main
 ```
 
-The fork touches only: `app/config.py`, `app/token.py`, `app/events.py`,
-`app/tasks.py`, `app/services/transaction_lookup.py`, `app/chains/optimism.py`,
-`app/chains/arbitrum.py`. Merge conflicts should be limited to these files.
 When upstream adopts a migration (e.g. switches `OP-USDT` to USDt0 itself),
 drop the corresponding fork change.
+
+## Container images
+
+GitHub Actions publishes Linux `amd64` images to GitHub Container Registry
+(GHCR). A push to `main` publishes `sha-<full-commit-sha>`. A Git tag like
+`v1.1.3-oa.1` publishes the image tag `1.1.3-oa.1`.
+
+Use a versioned image or its digest in Compose. For example:
+
+```yaml
+image: ghcr.io/openaegis/evm-shkeeper:1.1.3-oa.1
+```
+
+The workflow uses the repository's `GITHUB_TOKEN` to publish images.
+After a release, update the image reference in Compose and pull the new
+version before recreating the EVM services.
 
 ## License
 
