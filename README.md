@@ -74,12 +74,12 @@ drop the corresponding fork change.
 
 GitHub Actions publishes Linux `amd64` images to GitHub Container Registry
 (GHCR). A push to `main` publishes `sha-<full-commit-sha>`. A Git tag like
-`v1.1.3-oa.1` publishes the image tag `1.1.3-oa.1`.
+`v1.1.3-oa.2` publishes the image tag `1.1.3-oa.2`.
 
 Use a versioned image or its digest in Compose. For example:
 
 ```yaml
-image: ghcr.io/openaegis/evm-shkeeper:1.1.3-oa.1
+image: ghcr.io/openaegis/evm-shkeeper:1.1.3-oa.2
 ```
 
 The workflow uses the repository's `GITHUB_TOKEN` to publish images.
