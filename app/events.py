@@ -16,12 +16,16 @@ def _network_key() -> str:
 
 
 def _token_contract_addresses() -> list[str]:
-    """Collect contract addresses of all configured tokens on active network."""
+    """Collect contract addresses of all configured tokens on active network,
+    including deprecated alias deployments."""
+    from .config import iter_token_contracts
+
     network = _network_key()
-    return [
-        config["TOKENS"][network][token]["contract_address"]
-        for token in config["TOKENS"][network]
-    ]
+    addresses = []
+    for token in config["TOKENS"][network]:
+        for entry in iter_token_contracts(token):
+            addresses.append(entry["contract_address"])
+    return addresses
 
 
 def handle_event(transaction) -> None:
@@ -168,24 +172,37 @@ def process_token_transfers(
     start_block: int,
     end_block: int,
 ) -> None:
+    from .config import iter_token_contracts
     from .tasks import drain_account
 
     for token_name in token_names:
-        token_instance = Token(token_name)
-        transfers = token_instance.get_all_transfers(start_block, end_block)
+        for contract_entry in iter_token_contracts(token_name):
+            token_instance = Token(token_name, contract_entry=contract_entry)
+            transfers = token_instance.get_all_transfers(start_block, end_block)
 
-        for transaction in transfers:
-            from_addr = token_instance.provider.to_checksum_address(transaction["from"])
-            to_addr = token_instance.provider.to_checksum_address(transaction["to"])
+            for transaction in transfers:
+                from_addr = token_instance.provider.to_checksum_address(
+                    transaction["from"]
+                )
+                to_addr = token_instance.provider.to_checksum_address(
+                    transaction["to"]
+                )
 
-            if from_addr not in accounts and to_addr not in accounts:
-                continue
+                if from_addr not in accounts and to_addr not in accounts:
+                    continue
 
-            handle_event(transaction)
-            walletnotify_shkeeper(token_name, transaction["txid"])
+                handle_event(transaction)
+                # Notifications always use the canonical token name: alias
+                # deployments are legacy variants of the same asset and the
+                # core only knows the canonical crypto.
+                walletnotify_shkeeper(token_name, transaction["txid"])
 
-            if _should_drain(from_addr, to_addr, accounts, end_block):
-                drain_account.delay(token_name, to_addr)
+                if _should_drain(from_addr, to_addr, accounts, end_block):
+                    drain_account.delay(
+                        token_name,
+                        to_addr,
+                        contract_entry["contract_address"],
+                    )
 
 
 def _save_last_block(app, block_number: int) -> None:

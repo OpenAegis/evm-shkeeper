@@ -476,10 +476,14 @@ class Coin:
 class Token:
     w3 = make_provider()
 
-    def __init__(self, symbol, init=True):
+    def __init__(self, symbol, init=True, contract_entry=None):
         self.symbol = symbol
-        self.contract_address = get_contract_address(symbol)
-        self.abi = get_contract_abi(symbol)
+        if contract_entry is None:
+            self.contract_address = get_contract_address(symbol)
+            self.abi = get_contract_abi(symbol)
+        else:
+            self.contract_address = contract_entry["contract_address"]
+            self.abi = contract_entry["abi"]
         self.fullnode = config["FULLNODE_URL"]
         self.provider = make_provider()
         self.contract = self.provider.eth.contract(

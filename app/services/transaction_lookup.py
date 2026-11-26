@@ -33,10 +33,13 @@ def resolve_transaction_direction(
 
 
 def _token_contract_addresses(network: str) -> list[str]:
-    return [
-        config["TOKENS"][network][token]["contract_address"]
-        for token in config["TOKENS"][network]
-    ]
+    from ..config import iter_token_contracts
+
+    addresses = []
+    for token in config["TOKENS"][network]:
+        for entry in iter_token_contracts(token):
+            addresses.append(entry["contract_address"])
+    return addresses
 
 
 class TransactionLookupService:
@@ -265,8 +268,28 @@ class TransactionLookupService:
         symbol: str,
         known_accounts: set,
     ) -> Any:
+        from ..config import iter_token_contracts
+
         token_instance = Token(symbol)
         transactions_array = token_instance.get_token_transaction(txid)
+        if not transactions_array:
+            # The payment may have used a legacy alias deployment (for example
+            # bridged USDT instead of USDt0); scan the other configured
+            # contracts before giving up.
+            for entry in iter_token_contracts(symbol):
+                if entry["canonical"]:
+                    continue
+                alias_instance = Token(symbol, contract_entry=entry)
+                transactions_array = alias_instance.get_token_transaction(txid)
+                if transactions_array:
+                    token_instance = alias_instance
+                    logger.warning(
+                        "Found %s transaction %s on legacy contract %s",
+                        symbol,
+                        txid,
+                        entry["contract_address"],
+                    )
+                    break
         if not transactions_array:
             logger.warning(
                 "There is not any token %s transaction with transactionID %s",

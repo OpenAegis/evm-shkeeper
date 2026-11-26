@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, text
 
 from . import celery
 from .chains import CHAINS
-from .config import COIN, config, get_min_token_transfer_threshold
+from .config import COIN, config, get_contract_address, get_min_token_transfer_threshold
 from .encryption import Encryption
 from .models import Accounts, db
 from .token import Token, Coin, get_all_accounts, make_provider, _get_l1_fee
@@ -151,7 +151,7 @@ def refresh_balances(self):
 
 @celery.task(bind=True)
 @skip_if_running
-def drain_account(self, symbol, account):
+def drain_account(self, symbol, account, contract_address=None):
     logger.warning(f"Start draining from account {account} crypto {symbol}")
     # return False
     if symbol == COIN:
@@ -159,7 +159,26 @@ def drain_account(self, symbol, account):
         destination = inst.get_fee_deposit_account()
         results = inst.drain_account(account, destination)
     elif symbol in config["TOKENS"][config["CURRENT_NETWORK"]].keys():
-        inst = Token(symbol)
+        # contract_address selects which deployment to drain: the canonical
+        # contract (default) or a legacy alias deployment that received funds.
+        if contract_address and contract_address != get_contract_address(symbol):
+            from .config import iter_token_contracts
+
+            entry = next(
+                (
+                    e
+                    for e in iter_token_contracts(symbol)
+                    if e["contract_address"].lower() == contract_address.lower()
+                ),
+                None,
+            )
+            if entry is None:
+                raise Exception(
+                    f"Contract {contract_address} is not configured for {symbol}"
+                )
+            inst = Token(symbol, contract_entry=entry)
+        else:
+            inst = Token(symbol)
         destination = inst.get_fee_deposit_account()
         results = inst.drain_tocken_account(account, destination)
     else:

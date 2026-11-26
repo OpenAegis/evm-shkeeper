@@ -138,9 +138,36 @@ def get_min_token_transfer_threshold(symbol):
     )
 
 
+def get_token_entry(symbol):
+    return config["TOKENS"][config["COIN_NETWORK"]][symbol]
+
+
 def get_contract_address(symbol):
-    return config["TOKENS"][config["COIN_NETWORK"]][symbol]["contract_address"]
+    return get_token_entry(symbol)["contract_address"]
 
 
 def get_contract_abi(symbol):
-    return config["TOKENS"][config["COIN_NETWORK"]][symbol]["abi"]
+    return get_token_entry(symbol)["abi"]
+
+
+def iter_token_contracts(symbol):
+    """Yield the canonical contract and every alias contract for a token.
+
+    Tokens that went through an in-place contract migration (for example
+    bridged USDT superseded by USDt0) can register deprecated deployments in
+    the optional "aliases" list.  Aliases are scanned so customers paying with
+    the legacy token are still credited, while payouts and balances always use
+    the canonical contract.
+    """
+    entry = get_token_entry(symbol)
+    yield {
+        "contract_address": entry["contract_address"],
+        "abi": entry["abi"],
+        "canonical": True,
+    }
+    for alias in entry.get("aliases", []):
+        yield {
+            "contract_address": alias["contract_address"],
+            "abi": alias.get("abi", entry["abi"]),
+            "canonical": False,
+        }
