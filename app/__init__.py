@@ -39,6 +39,10 @@ def create_app():
 
     app.register_blueprint(metrics_blueprint)
 
+    from .webhooks import webhook_blueprint
+
+    app.register_blueprint(webhook_blueprint)
+
     db.init_app(app)
     with app.app_context():
         db.create_all()

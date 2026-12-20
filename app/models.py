@@ -35,3 +35,13 @@ class Wallets(db.Model):
     status = db.Column(db.String(10))
     type = db.Column(db.String(30))
     __table_args__ = (db.UniqueConstraint("id"),)
+
+
+class TxNotifications(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    symbol = db.Column(db.String(30))
+    txid = db.Column(db.String(80))
+    source = db.Column(db.String(32))
+    status = db.Column(db.String(10))
+    claimed_at = db.Column(db.DateTime)
+    __table_args__ = (db.UniqueConstraint("symbol", "txid"),)

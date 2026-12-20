@@ -70,6 +70,42 @@ git merge upstream/main
 When upstream adopts a migration (e.g. switches `OP-USDT` to USDt0 itself),
 drop the corresponding fork change.
 
+## Deposit push notifications (webhooks)
+
+The block scanner is the fallback path; two independent webhook providers
+can push deposits in near real time. All of them — both providers and the
+scanner — funnel through one dedup layer (`tx_notifications` table), so a
+transaction is notified exactly once no matter how many paths see it.
+
+- **Alchemy Notify** (primary) — `POST /webhooks/alchemy`. Covers all six
+  chains (Ethereum, Arbitrum, Optimism, BNB, Polygon, Avalanche) including
+  internal transfers. HMAC-SHA256 verified (`X-Alchemy-Signature`).
+- **QuickNode Streams** (backup) — `POST /webhooks/quicknode`. A stream per
+  network runs a filter function embedding a bloom filter of the deposit
+  addresses; HMAC-SHA256 verified (`X-QN-Signature`).
+
+Both endpoints are fail-closed: without a signing key they reject every
+request. Subscriptions are reconciled automatically by the
+`sync_webhook_subscriptions` periodic task (and right after each new
+deposit address is generated): Alchemy subscriptions are PATCHed with the
+address diff, QuickNode streams get a re-rendered filter.
+
+Configuration (server-side env, never committed):
+
+| Variable | Purpose |
+|---|---|
+| `WEBHOOK_PUBLIC_URL` | Public base URL of this backend, e.g. `https://evm-backend.example.com` |
+| `ALCHEMY_NOTIFY_TOKEN` | Alchemy Notify auth token (dashboard → Webhooks → Notify token); enables the primary path |
+| `ALCHEMY_WEBHOOK_SIGNING_KEY` | Optional static signing key; per-webhook keys are otherwise persisted automatically after provisioning |
+| `QUICKNODE_STREAMS_API_KEY` | QuickNode API key with `STREAMS_REST` permission; enables the backup path |
+| `QUICKNODE_STREAMS_SECURITY_TOKEN` | Shared secret for the stream webhook destination; delivery signatures are verified against it |
+| `WEBHOOK_SYNC_EVERY_SECONDS` | Subscription reconciliation interval (default 600) |
+| `WEBHOOK_NOTIFY_CLAIM_TTL_SECONDS` | After this long a crashed claimant's pending notification is retried (default 600) |
+
+The beat scheduler only registers the sync task when at least one provider
+plus `WEBHOOK_PUBLIC_URL` is configured, so unconfigured deployments behave
+exactly as before (scanner only).
+
 ## Container images
 
 GitHub Actions publishes Linux `amd64` images to GitHub Container Registry
