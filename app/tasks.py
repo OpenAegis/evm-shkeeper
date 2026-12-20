@@ -635,6 +635,29 @@ def sweep_foreign_chains(self):
                 db.engine.dispose()
 
 
+@celery.task(bind=True)
+@skip_if_running
+def sync_webhook_subscriptions(self):
+    """Reconcile webhook provider subscriptions with the deposit address set.
+
+    Providers without credentials configured return enabled=False; a failure
+    of one provider never blocks the other."""
+    from app import create_app
+
+    app = create_app()
+    app.app_context().push()
+    try:
+        from .webhooks import sync_webhook_subscriptions as _sync
+
+        results = _sync()
+        logger.warning(f"webhook subscription sync: {results}")
+        return results
+    finally:
+        with app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+
+
 @celery.on_after_configure.connect
 def setup_periodic_tasks(sender, **kwargs):
     # sender.add_periodic_task(
@@ -653,3 +676,13 @@ def setup_periodic_tasks(sender, **kwargs):
     _sweep_interval = int(os.environ.get("SWEEP_FOREIGN_CHAINS_EVERY_SECONDS", "0"))
     if _sweep_interval > 0:
         sender.add_periodic_task(_sweep_interval, sweep_foreign_chains.s())
+
+    # Keep webhook provider subscriptions in sync with deposit addresses.
+    # No-op unless at least one provider is configured (see app/webhooks.py).
+    if (
+        config.get("ALCHEMY_NOTIFY_TOKEN")
+        or config.get("QUICKNODE_STREAMS_API_KEY")
+    ) and config.get("WEBHOOK_PUBLIC_URL"):
+        sender.add_periodic_task(
+            int(config["WEBHOOK_SYNC_EVERY_SECONDS"]), sync_webhook_subscriptions.s()
+        )

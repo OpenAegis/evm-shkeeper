@@ -128,6 +128,26 @@ config = {
     "FORCE_ADD_WALLETS_TO_DB": os.environ.get("FORCE_ADD_WALLETS_TO_DB", "False"),
     "L1_GAS_PRICE_ORACLE": getattr(_chain, "L1_GAS_PRICE_ORACLE", None),
     "USE_POA_MIDDLEWARE": getattr(_chain, "USE_POA_MIDDLEWARE", False),
+    # Push notification providers (see app/webhooks.py). Secrets stay in
+    # server-side env configuration; the sync task persists only
+    # provider-generated ids/signing keys in the settings table.
+    "WEBHOOK_PUBLIC_URL": os.environ.get("WEBHOOK_PUBLIC_URL", ""),
+    "WEBHOOK_NOTIFY_MAX_ATTEMPTS": os.environ.get("WEBHOOK_NOTIFY_MAX_ATTEMPTS", "5"),
+    "WEBHOOK_NOTIFY_CLAIM_TTL_SECONDS": os.environ.get(
+        "WEBHOOK_NOTIFY_CLAIM_TTL_SECONDS", "600"
+    ),
+    "WEBHOOK_SIGNATURE_TOLERANCE_SECONDS": os.environ.get(
+        "WEBHOOK_SIGNATURE_TOLERANCE_SECONDS", "300"
+    ),
+    "WEBHOOK_SYNC_EVERY_SECONDS": int(
+        os.environ.get("WEBHOOK_SYNC_EVERY_SECONDS", 600)
+    ),
+    "ALCHEMY_NOTIFY_TOKEN": os.environ.get("ALCHEMY_NOTIFY_TOKEN", ""),
+    "ALCHEMY_WEBHOOK_SIGNING_KEY": os.environ.get("ALCHEMY_WEBHOOK_SIGNING_KEY", ""),
+    "QUICKNODE_STREAMS_API_KEY": os.environ.get("QUICKNODE_STREAMS_API_KEY", ""),
+    "QUICKNODE_STREAMS_SECURITY_TOKEN": os.environ.get(
+        "QUICKNODE_STREAMS_SECURITY_TOKEN", ""
+    ),
 }
 
 
