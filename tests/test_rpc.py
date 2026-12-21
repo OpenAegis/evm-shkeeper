@@ -40,6 +40,7 @@ class RPCStub:
         self.max_batch_size = None
         self.max_log_range = None
         self.log_limit_addresses = None
+        self.rate_limit_message = "limit exceeded"
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
         self.head = 1000
@@ -72,7 +73,7 @@ class RPCStub:
                         return {
                             "jsonrpc": "2.0",
                             "id": req.get("id"),
-                            "error": {"code": -32005, "message": "limit exceeded"},
+                            "error": {"code": -32005, "message": outer.rate_limit_message},
                         }
                     if method == "eth_chainId":
                         result = CHAIN_ID_HEX
@@ -231,6 +232,34 @@ class TestFailover:
         limited.mode = "ratelimit"
         w3 = make_w3([(limited.url, "a"), (alive.url, "b")])
         assert w3.eth.chain_id == 1
+
+    @pytest.mark.parametrize("method, mode, message", [
+        ("logs", "ratelimit", "limit exceeded"),
+        ("batch", "ratelimit", "limit exceeded"),
+        ("batch", "ratelimit", "batch rate limit exceeded"),
+        ("logs", "ratelimit", "provider quota exhausted"),
+        ("logs", "ratelimit", "too many requests"),
+        ("logs", "429", None),
+    ])
+    def test_scan_rate_limits_cool_down_and_switch_endpoint(self, stubs, method, mode, message):
+        primary, backup = stubs(), stubs()
+        backup.head = 990
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")], cooldown=60)
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == primary.head
+            primary.mode = mode
+            primary.rate_limit_message = message
+            with pytest.raises(RPCScanEndpointChanged):
+                if method == "batch":
+                    with w3.batch_requests() as batch:
+                        batch.add(w3.eth.get_block(100, True))
+                        batch.execute()
+                else:
+                    w3.eth.get_logs({"fromBlock": 100, "toBlock": 101})
+        assert [endpoint.url for endpoint in w3.provider._ordered_states()] == [backup.url]
+        assert backup.requests == primary.requests[1:]
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == backup.head
 
     def test_scan_splits_on_serving_endpoint_before_trying_another(self, stubs):
         limited, backup = stubs(), stubs()

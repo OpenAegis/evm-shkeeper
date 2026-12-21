@@ -66,19 +66,18 @@ def _request_size_error(method, error):
         return False
 
     message = str(error.get("message", "")).strip().lower()
-    if (
-        (error.get("code") == -32005 and message == "limit exceeded")
-        or any(phrase in message for phrase in (
-            "query returned more than", "too many results", "too many logs",
-            "response size exceeded", "response too large", "log response size",
-        ))
-    ):
+    if any(phrase in message for phrase in (
+        "query returned more than", "too many results", "too many logs", "exceeds max results",
+        "response size exceeded", "response too large", "log response size",
+    )):
         return True
 
     if method == "__batch__":
-        return "batch" in message and any(
-            word in message for word in ("limit", "too large", "too many", "maximum")
-        )
+        return any(phrase in message for phrase in (
+            "batch limit", "batch too large", "maximum batch size", "batch size limit",
+            "too many requests in batch", "too many requests in a batch",
+            "maximum number of requests in a batch",
+        ))
     return (
         "block range" in message and any(
             word in message for word in ("limit", "exceed", "too wide", "too large", "maximum")
@@ -297,8 +296,11 @@ class FailoverHTTPProvider(HTTPProvider):
                 if state is scan_endpoint and _can_split_scan_request(method, request_data):
                     raise size_error
                 continue
-            if any(marker in str(error.get("message", "")).lower()
-                   for error in errors for marker in _RATE_LIMIT_MARKERS):
+            if any(
+                error.get("code") == -32005
+                or any(marker in str(error.get("message", "")).lower() for marker in _RATE_LIMIT_MARKERS)
+                for error in errors
+            ):
                 last_error = ValueError("rate limited by endpoint")
                 self._mark_failure(state, "rate-limit RPC error")
                 continue
