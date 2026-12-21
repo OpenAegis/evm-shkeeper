@@ -18,7 +18,7 @@ class TestProcessBlock:
             {
                 "from": "0x" + "1" * 40,
                 "to": None,
-                "hash": MagicMock(hex=lambda: "0xabc"),
+                "hash": MagicMock(hex=lambda: "0xabababababababababababababababababababababababababababababababab"),
             },
         ]
         with patch("app.events.walletnotify_shkeeper") as notify:
@@ -34,7 +34,7 @@ class TestProcessBlock:
             {
                 "from": sender,
                 "to": our_addr,
-                "hash": MagicMock(hex=lambda: "0xdead"),
+                "hash": MagicMock(hex=lambda: "0xdededededededededededededededededededededededededededededededede"),
             },
         ]
         with (
@@ -59,7 +59,7 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": "0x" + "22" * 20,
                     "input": "0x" + "00" * 10 + our_addr[2:],
-                    "hash": MagicMock(hex=lambda: "0xdead"),
+                    "hash": MagicMock(hex=lambda: "0xdededededededededededededededededededededededededededededededede"),
                 },
             ],
         }
@@ -70,7 +70,7 @@ class TestInternalTransactions:
             process_internal_transactions(
                 block, accounts, token_addresses=[], block_txs=[]
             )
-        notify.assert_called_once_with("ETH", "0xdead")
+        notify.assert_called_once_with("ETH", "dededededededededededededededededededededededededededededededede")
 
     @patch("app.events.walletnotify_shkeeper")
     def test_skipped_when_disabled(self, notify):
@@ -93,7 +93,7 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": token_contract,
                     "input": "0x" + "00" * 10 + our_addr[2:],
-                    "hash": MagicMock(hex=lambda: "0xbeef"),
+                    "hash": MagicMock(hex=lambda: "0xbebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebe"),
                 },
             ],
         }
@@ -119,7 +119,7 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": "0x" + "22" * 20,
                     "input": "0x" + "00" * 10 + our_addr[2:],
-                    "hash": MagicMock(hex=lambda: "0xdead"),
+                    "hash": MagicMock(hex=lambda: "0xdededededededededededededededededededededededededededededededede"),
                 },
             ],
         }
@@ -145,7 +145,7 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": "0x" + "22" * 20,
                     "input": "0x1234",
-                    "hash": MagicMock(hex=lambda: "0xdead"),
+                    "hash": MagicMock(hex=lambda: "0xdededededededededededededededededededededededededededededededede"),
                 },
             ],
         }
@@ -169,7 +169,7 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": "0x" + "22" * 20,
                     "input": raw_input,
-                    "hash": MagicMock(hex=lambda: "0xcafe"),
+                    "hash": MagicMock(hex=lambda: "0xcacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"),
                 },
             ],
         }
@@ -178,7 +178,7 @@ class TestInternalTransactions:
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
         ):
             process_internal_transactions(block, accounts, [], [])
-        notify.assert_called_once_with("ETH", "0xcafe")
+        notify.assert_called_once_with("ETH", "cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca")
 
     @patch("app.events.walletnotify_shkeeper")
     def test_dedup_internal_within_block(self, notify):
@@ -193,13 +193,13 @@ class TestInternalTransactions:
                     "from": "0x" + "11" * 20,
                     "to": "0x" + "22" * 20,
                     "input": input_data,
-                    "hash": MagicMock(hex=lambda: "0xaaa"),
+                    "hash": MagicMock(hex=lambda: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 },
                 {
                     "from": "0x" + "33" * 20,
                     "to": "0x" + "44" * 20,
                     "input": input_data,
-                    "hash": MagicMock(hex=lambda: "0xbbb"),
+                    "hash": MagicMock(hex=lambda: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
                 },
             ],
         }
@@ -208,7 +208,7 @@ class TestInternalTransactions:
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
         ):
             process_internal_transactions(block, accounts, [], [])
-        notify.assert_called_once_with("ETH", "0xaaa")
+        notify.assert_called_once_with("ETH", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 
 class TestLogLoop:

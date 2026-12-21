@@ -1,12 +1,31 @@
+import re
 import time
+from datetime import datetime, timedelta
 
 import ahocorasick
 import requests as rq
+from sqlalchemy.exc import IntegrityError
+
 from .config import config
 from .logging import logger
-from .models import Settings, db
+from .models import Settings, TxNotifications, db
 from .token import Token, get_all_accounts, make_provider
 from .utils import chain_head, tx_input_hex
+
+HEX_TXID = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
+
+
+def normalize_tx_hash(value):
+    """Normalize an EVM transaction hash to the bare lowercase hex form the
+    scanner has always used for notifications (HexBytes.hex() output, no
+    0x prefix), so scanner and webhook paths claim the same (symbol, txid)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    if not HEX_TXID.match(value):
+        return None
+    return value[2:] if value.startswith("0x") else value
+
 
 w3 = make_provider()
 
@@ -32,13 +51,21 @@ def handle_event(transaction) -> None:
     logger.info("new transaction: %r", transaction)
 
 
-def walletnotify_shkeeper(symbol: str, txid: str) -> bool:
-    """Notify SHKeeper about a transaction."""
+def walletnotify_shkeeper(symbol: str, txid: str, max_attempts=None) -> bool:
+    """Notify SHKeeper about a transaction.
+
+    Scanner callers omit max_attempts and retry until the core accepts, as
+    before. Webhook background threads pass max_attempts so a down core
+    cannot pile up unbounded retry loops; the dedup claim then stays pending
+    and is reclaimed for retry after WEBHOOK_NOTIFY_CLAIM_TTL_SECONDS.
+    """
     logger.warning("Notifying about %s/%s", symbol, txid)
     url = f'http://{config["SHKEEPER_HOST"]}/api/v1/walletnotify/{symbol}/{txid}'
     headers = {"X-Shkeeper-Backend-Key": config["SHKEEPER_KEY"]}
 
+    attempt = 0
     while True:
+        attempt += 1
         try:
             response = rq.post(url, headers=headers).json()
             if response.get("status") == "success":
@@ -50,10 +77,143 @@ def walletnotify_shkeeper(symbol: str, txid: str) -> bool:
                 txid,
                 response,
             )
-            time.sleep(5)
         except Exception as exc:
             logger.warning("Notification error %s/%s: %s", symbol, txid, exc)
-            time.sleep(10)
+        if max_attempts is not None and attempt >= max_attempts:
+            return False
+        time.sleep(5)
+
+
+# ── unified notification dedup ───────────────────────────────────────────
+#
+# Both webhook providers push the same deposits and the block scanner finds
+# them too. Every path funnels through notify_tx, which atomically claims
+# (symbol, txid) in the tx_notifications table: the first claimant delivers
+# the notification, everyone else skips it. A crashed claimant leaves a
+# pending row that is reclaimed after the TTL so retries still go through.
+
+def _insert_ignore_clause():
+    """Dialect-specific atomic insert-or-ignore for the dedup claim: only an
+    actual DB-level conflict resolution can be atomic across concurrent
+    webhook worker threads (mysql: INSERT IGNORE, sqlite: ON CONFLICT)."""
+    dialect = db.engine.dialect.name
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        return lambda values: sqlite_insert(TxNotifications).values(
+            values
+        ).on_conflict_do_nothing(index_elements=["symbol", "txid"])
+    if dialect in ("mysql", "mariadb"):
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        return lambda values: mysql_insert(TxNotifications).values(values).prefix_with(
+            "IGNORE"
+        )
+
+    def fallback(values):
+        # Unsupported dialect: plain insert, IntegrityError handled upstream.
+        from sqlalchemy import insert as sql_insert
+
+        return sql_insert(TxNotifications).values(values)
+
+    return fallback
+
+
+def claim_tx_notification(symbol: str, txid: str, source: str) -> bool:
+    """Atomically claim (symbol, txid) for notification. Returns True when
+    the caller owns the notification and must deliver it."""
+    now = datetime.utcnow()
+    ttl = timedelta(seconds=int(config.get("WEBHOOK_NOTIFY_CLAIM_TTL_SECONDS", 600)))
+    row = {
+        "symbol": symbol,
+        "txid": txid,
+        "source": source,
+        "status": "pending",
+        "claimed_at": now,
+    }
+    inserted = False
+    for attempt in range(4):
+        try:
+            insert = _insert_ignore_clause()(row)
+            result = db.session.execute(insert)
+            db.session.commit()
+            inserted = (result.rowcount or 0) > 0
+            break
+        except IntegrityError:
+            db.session.rollback()
+            break
+        except Exception as exc:
+            # Transient failures (lock contention, connection drops) must
+            # fail closed: claiming here would duplicate the notification.
+            db.session.rollback()
+            if attempt == 3:
+                logger.warning(
+                    "Tx notification dedup store failed for %s/%s: %s",
+                    symbol,
+                    txid,
+                    exc,
+                )
+                return False
+            time.sleep(0.05 * (attempt + 1))
+    if inserted:
+        return True
+    # The row exists already: only an expired pending claim may be retaken.
+    reclaimed = (
+        TxNotifications.query.filter_by(symbol=symbol, txid=txid, status="pending")
+        .filter(TxNotifications.claimed_at < now - ttl)
+        .update({"claimed_at": now, "source": source}, synchronize_session=False)
+    )
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.warning(
+            "Tx notification dedup reclaim failed for %s/%s: %s", symbol, txid, exc
+        )
+        return False
+    return reclaimed > 0
+
+
+def complete_tx_notification(symbol: str, txid: str) -> None:
+    try:
+        (
+            TxNotifications.query.filter_by(
+                symbol=symbol, txid=txid, status="pending"
+            ).update({"status": "done"}, synchronize_session=False)
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.warning(
+            "Tx notification dedup complete failed for %s/%s: %s", symbol, txid, exc
+        )
+
+
+def notify_tx(symbol: str, txid: str, source: str, max_attempts=None) -> bool:
+    """Deliver a deposit notification at most once per (symbol, txid) across
+    both webhook providers and the block scanner."""
+    if not txid:
+        return False
+    if not claim_tx_notification(symbol, txid, source):
+        logger.warning(
+            "Tx %s/%s already claimed, skipping duplicate notification",
+            symbol,
+            txid,
+        )
+        return False
+    if max_attempts is None:
+        delivered = walletnotify_shkeeper(symbol, txid)
+    else:
+        delivered = walletnotify_shkeeper(symbol, txid, max_attempts=max_attempts)
+    if not delivered:
+        logger.warning(
+            "Notification for %s/%s not delivered, claim left pending for retry",
+            symbol,
+            txid,
+        )
+        return False
+    complete_tx_notification(symbol, txid)
+    return True
 
 
 def _should_drain(sender: str, recipient: str, accounts: set, ref_block: int) -> bool:
@@ -83,9 +243,10 @@ def process_block(block, accounts: set, last_batch_block: int) -> list[str]:
             block_txs.append(tx_to.lower())
             block_txs.append(tx_from.lower())
 
-            walletnotify_shkeeper(
+            notify_tx(
                 config["COIN_SYMBOL"],
-                transaction["hash"].hex(),
+                normalize_tx_hash(transaction["hash"].hex()),
+                "scanner",
             )
 
             if _should_drain(tx_from, tx_to, accounts, last_batch_block):
@@ -159,9 +320,10 @@ def process_internal_transactions(
                 full_address,
             )
             block_internal_txs.append(address_lower)
-            walletnotify_shkeeper(
+            notify_tx(
                 config["COIN_SYMBOL"],
-                transaction["hash"].hex(),
+                normalize_tx_hash(transaction["hash"].hex()),
+                "scanner",
             )
             break
 
@@ -195,7 +357,7 @@ def process_token_transfers(
                 # Notifications always use the canonical token name: alias
                 # deployments are legacy variants of the same asset and the
                 # core only knows the canonical crypto.
-                walletnotify_shkeeper(token_name, transaction["txid"])
+                notify_tx(token_name, normalize_tx_hash(transaction["txid"]), "scanner")
 
                 if _should_drain(from_addr, to_addr, accounts, end_block):
                     drain_account.delay(

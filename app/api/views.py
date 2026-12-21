@@ -49,6 +49,15 @@ def generate_new_address():
             db.engine.dispose()
 
     logger.info("Added new address and wallet added to DB")
+    # Hand the fresh deposit address to webhook providers promptly instead of
+    # waiting for the periodic reconciliation. Best-effort: the periodic sync
+    # covers the same ground, so a broker hiccup must not fail the request.
+    try:
+        from ..tasks import sync_webhook_subscriptions
+
+        sync_webhook_subscriptions.delay()
+    except Exception as exc:
+        logger.warning(f"webhook subscription sync dispatch failed: {exc}")
     return {"status": "success", "address": acc.address}
 
 
