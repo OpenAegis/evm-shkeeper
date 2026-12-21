@@ -4,6 +4,25 @@ WALLET_ALIASES = ("AVALANCHE",)
 CHAIN_NAME = "avalanche"
 
 DB_NAME = "avalanche-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence (incl. the
+# measured-dead SHKeeper fullnode candidate) in docs/rpc-endpoints.md.
+
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # Ava Labs official public RPC — https://build.avax.network/docs/public-api-server
+        {"url": "https://api.avax.network/ext/bc/C/rpc", "operator": "avalanche-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/43114
+        {"url": "https://avalanche-c-chain-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+    "testnet": [
+        # Ava Labs official Fuji testnet RPC — https://build.avax.network/docs/public-api-server
+        {"url": "https://api.avax-test.network/ext/bc/C/rpc", "operator": "avalanche-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/43113
+        {"url": "https://avalanche-fuji-c-chain-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://api.avax-test.network/ext/bc/C/rpc'
 FULLNODE_URL = "http://avalanche:9650/ext/bc/C/rpc"

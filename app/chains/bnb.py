@@ -4,6 +4,28 @@ WALLET_ALIASES = ()
 CHAIN_NAME = "bnb"
 
 DB_NAME = "bnb-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+# NOTE: every bsc-dataseed*/nodereal endpoint listed in the official docs answers
+# blocks but fails eth_getLogs with -32005 "limit exceeded" even for a 1-block
+# range, so they cannot serve the token scanner and are NOT in the default
+# rotation (documented in docs/rpc-endpoints.md, can be re-added via
+# FULLNODE_URLS for block-scan-only use).
+
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # BlockMachine public endpoint, listed in the official BNB Chain docs
+        # https://docs.bnbchain.org/bnb-smart-chain/developers/json_rpc/json-rpc-endpoint
+        {"url": "https://rpc-bnb.blockmachine.io", "operator": "blockmachine"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/56
+        {"url": "https://bsc-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+    "testnet": [
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/97
+        {"url": "https://bsc-testnet-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://bsc-testnet-rpc.publicnode.com'
 FULLNODE_URL = "http://bnb:8545"

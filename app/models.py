@@ -37,6 +37,28 @@ class Wallets(db.Model):
     __table_args__ = (db.UniqueConstraint("id"),)
 
 
+class ManualReview(db.Model):
+    """Incoming payment that failed multi-source verification.
+
+    Rows here are NOT auto-credited in SHKeeper: the scanner re-checks them
+    periodically, and anything that stays unresolved needs manual review.
+    """
+
+    id = db.Column(db.Integer, primary_key=True)
+    txid = db.Column(db.String(80))
+    symbol = db.Column(db.String(20))
+    recipient = db.Column(db.String(70))
+    contract_address = db.Column(db.String(70))
+    reason = db.Column(db.String(500))
+    status = db.Column(db.String(20), default="pending")
+    create_time = db.Column(
+        db.DateTime,
+        default=db.func.current_timestamp(),
+        onupdate=db.func.current_timestamp(),
+    )
+    __table_args__ = (db.UniqueConstraint("txid", "symbol", name="uq_review_tx"),)
+
+
 class TxNotifications(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     symbol = db.Column(db.String(30))

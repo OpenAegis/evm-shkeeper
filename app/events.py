@@ -8,7 +8,8 @@ from sqlalchemy.exc import IntegrityError
 
 from .config import config
 from .logging import logger
-from .models import Settings, TxNotifications, db
+from .models import ManualReview, Settings, TxNotifications, db
+from .rpc import verify_transfer
 from .token import Token, get_all_accounts, make_provider
 from .utils import chain_head, tx_input_hex
 
@@ -224,10 +225,145 @@ def _should_drain(sender: str, recipient: str, accounts: set, ref_block: int) ->
     )
 
 
-def process_block(block, accounts: set, last_batch_block: int) -> list[str]:
-    """Process native coin transactions (ETH or chain coin)."""
+def _is_incoming(sender: str, recipient: str, accounts: set) -> bool:
+    return recipient in accounts and sender not in accounts
+
+
+# ── multi-source payment verification (funds-safety gate) ────────────────
+#
+# An incoming payment is auto-processed only when at least
+# VERIFICATION_MIN_OPERATORS independent RPC operators agree on recipient,
+# amount and confirmation depth. Otherwise it lands in the manual_reviews
+# table and is NOT auto-credited; the scan loop re-verifies pending entries
+# periodically.
+
+
+def _verification_kwargs():
+    return {
+        "endpoints": config["FULLNODE_ENDPOINTS"],
+        "timeout": int(config["VERIFICATION_TIMEOUT"]),
+        "min_operators": int(config["VERIFICATION_MIN_OPERATORS"]),
+        "min_confirmations": int(config["VERIFICATION_MIN_CONFIRMATIONS"]),
+    }
+
+
+def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> bool:
+    """Multi-source verification gate for one incoming payment.
+
+    Returns True only when enough independent operators agree on the
+    transfer. Otherwise the payment is queued for manual review.
+    """
+    kwargs = _verification_kwargs()
+    endpoints = kwargs.pop("endpoints")
+    result = verify_transfer(
+        endpoints,
+        txid,
+        token_contract=token_contract,
+        **kwargs,
+    )
+    if result.status == "verified":
+        logger.warning("Multi-source verification passed for %s/%s", symbol, txid)
+        return True
+
+    logger.warning(
+        "MANUAL REVIEW required for %s/%s to %s — NOT auto-crediting: %s",
+        symbol,
+        txid,
+        recipient,
+        result.detail,
+    )
+    try:
+        existing = ManualReview.query.filter_by(txid=txid, symbol=symbol).first()
+        if existing is None:
+            db.session.add(
+                ManualReview(
+                    txid=txid,
+                    symbol=symbol,
+                    recipient=recipient,
+                    contract_address=token_contract,
+                    reason=result.detail[:490],
+                    status="pending",
+                )
+            )
+        else:
+            existing.reason = result.detail[:490]
+            db.session.add(existing)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+    return False
+
+
+def recheck_manual_reviews() -> None:
+    """Re-verify pending manual-review payments; process newly verified ones."""
     from .tasks import drain_account
 
+    try:
+        pending = ManualReview.query.filter_by(status="pending").all()
+    except Exception:
+        db.session.rollback()
+        return
+
+    for review in pending:
+        # Prefer the contract recorded when the payment was first seen:
+        # alias deployments (legacy token migrations) would otherwise never
+        # re-verify because the canonical contract has no matching logs.
+        token_contract = review.contract_address
+        if token_contract is None and review.symbol != config["COIN_SYMBOL"]:
+            token_contract = get_token_entry_contract(review.symbol)
+        kwargs = _verification_kwargs()
+        endpoints = kwargs.pop("endpoints")
+        result = verify_transfer(
+            endpoints,
+            review.txid,
+            token_contract=token_contract,
+            **kwargs,
+        )
+        if result.status != "verified":
+            continue
+        logger.warning(
+            "Manual review %s/%s now verified across %s operators — processing",
+            review.symbol,
+            review.txid,
+            result.consistent_operators,
+        )
+        review.status = "verified"
+        try:
+            db.session.add(review)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            continue
+        notify_tx(review.symbol, normalize_tx_hash(review.txid), "verification-recheck")
+        drain_account.delay(review.symbol, review.recipient, token_contract)
+
+
+def get_token_entry_contract(symbol):
+    if symbol == config["COIN_SYMBOL"]:
+        return None
+    network = _network_key()
+    if symbol in config["TOKENS"][network]:
+        return config["TOKENS"][network][symbol]["contract_address"]
+    return None
+
+
+def handle_incoming_payment(
+    symbol, txid, sender, recipient, accounts, ref_block, token_contract=None
+) -> None:
+    """Verify, notify and drain an incoming payment (funds-safety critical path)."""
+    from .tasks import drain_account
+
+    if not verify_incoming_payment(
+        symbol, txid, recipient, token_contract=token_contract
+    ):
+        return
+    notify_tx(symbol, normalize_tx_hash(txid), "scanner")
+    if _should_drain(sender, recipient, accounts, ref_block):
+        drain_account.delay(symbol, recipient, token_contract)
+
+
+def process_block(block, accounts: set, last_batch_block: int) -> list[str]:
+    """Process native coin transactions (ETH or chain coin)."""
     block_txs = []
 
     for transaction in block.transactions:
@@ -243,14 +379,19 @@ def process_block(block, accounts: set, last_batch_block: int) -> list[str]:
             block_txs.append(tx_to.lower())
             block_txs.append(tx_from.lower())
 
-            notify_tx(
-                config["COIN_SYMBOL"],
-                normalize_tx_hash(transaction["hash"].hex()),
-                "scanner",
-            )
-
-            if _should_drain(tx_from, tx_to, accounts, last_batch_block):
-                drain_account.delay(config["COIN_SYMBOL"], tx_to)
+            txid = transaction["hash"].hex()
+            if _is_incoming(tx_from, tx_to, accounts):
+                handle_incoming_payment(
+                    config["COIN_SYMBOL"],
+                    txid,
+                    tx_from,
+                    tx_to,
+                    accounts,
+                    last_batch_block,
+                )
+            else:
+                # outgoing/self transfers originate from our own wallets
+                notify_tx(config["COIN_SYMBOL"], normalize_tx_hash(txid), "scanner")
 
     return block_txs
 
@@ -320,11 +461,11 @@ def process_internal_transactions(
                 full_address,
             )
             block_internal_txs.append(address_lower)
-            notify_tx(
-                config["COIN_SYMBOL"],
-                normalize_tx_hash(transaction["hash"].hex()),
-                "scanner",
-            )
+            txid = transaction["hash"].hex()
+            # internal transfers are incoming payments by construction —
+            # they must pass the same multi-source verification gate
+            if verify_incoming_payment(config["COIN_SYMBOL"], txid, full_address):
+                notify_tx(config["COIN_SYMBOL"], normalize_tx_hash(txid), "scanner")
             break
 
 
@@ -335,7 +476,6 @@ def process_token_transfers(
     end_block: int,
 ) -> None:
     from .config import iter_token_contracts
-    from .tasks import drain_account
 
     for token_name in token_names:
         for contract_entry in iter_token_contracts(token_name):
@@ -354,16 +494,22 @@ def process_token_transfers(
                     continue
 
                 handle_event(transaction)
-                # Notifications always use the canonical token name: alias
-                # deployments are legacy variants of the same asset and the
-                # core only knows the canonical crypto.
-                notify_tx(token_name, normalize_tx_hash(transaction["txid"]), "scanner")
-
-                if _should_drain(from_addr, to_addr, accounts, end_block):
-                    drain_account.delay(
+                if _is_incoming(from_addr, to_addr, accounts):
+                    handle_incoming_payment(
                         token_name,
+                        transaction["txid"],
+                        from_addr,
                         to_addr,
-                        contract_entry["contract_address"],
+                        accounts,
+                        end_block,
+                        token_contract=contract_entry["contract_address"],
+                    )
+                else:
+                    # Notifications always use the canonical token name: alias
+                    # deployments are legacy variants of the same asset and the
+                    # core only knows the canonical crypto.
+                    notify_tx(
+                        token_name, normalize_tx_hash(transaction["txid"]), "scanner"
                     )
 
 
@@ -437,6 +583,12 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
             end = min(last_checked_block + batch_size, target_block)
 
             logger.warning("Scanning blocks %s - %s", start, end)
+
+            if end % int(config["VERIFICATION_RECHECK_EVERY_BLOCKS"]) < batch_size:
+                try:
+                    recheck_manual_reviews()
+                except Exception as exc:
+                    logger.warning("Manual review recheck failed: %s", exc)
 
             with w3.batch_requests() as batch:
                 for block_num in range(start, end + 1):

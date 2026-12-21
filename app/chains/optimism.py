@@ -4,6 +4,30 @@ WALLET_ALIASES = ("OP",)
 CHAIN_NAME = "optimism"
 
 DB_NAME = "optimism-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # Optimism Foundation official public RPC — https://docs.optimism.io/chain/networks
+        {"url": "https://mainnet.optimism.io", "operator": "optimism-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/10
+        # NOTE: rejects eth_getTransactionReceipt ("archive requests") on this
+        # chain — fine for scanning, cannot count toward verification quorums.
+        {"url": "https://optimism-rpc.publicnode.com", "operator": "publicnode"},
+        # BlockMachine direct endpoints — operator listed in the official BNB
+        # Chain docs; measured batch/getLogs/receipt-capable 2026-12-21.
+        # Needed because PublicNode rejects eth_getTransactionReceipt as
+        # "archive requests" on Optimism (see docs/rpc-endpoints.md).
+        {"url": "https://rpc-optimism.blockmachine.io", "operator": "blockmachine"},
+    ],
+    "sepolia": [
+        # Optimism Foundation official testnet RPC — https://docs.optimism.io/chain/networks
+        {"url": "https://sepolia.optimism.io", "operator": "optimism-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/11155420
+        {"url": "https://optimism-sepolia-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://sepolia.optimism.io'
 FULLNODE_URL = "http://optimism:8547"

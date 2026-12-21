@@ -4,6 +4,26 @@ WALLET_ALIASES = ("POLYGON",)
 CHAIN_NAME = "polygon"
 
 DB_NAME = "polygon-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+# Not used: https://polygon.drpc.org — rejects batched eth_getBlockByNumber
+# requests with HTTP 400 ("Batch requests are limited to 0"), incompatible with
+# the scanner's block batching.
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/137
+        {"url": "https://polygon-bor-rpc.publicnode.com", "operator": "publicnode"},
+        # QuickNode public (unauthenticated) endpoint — https://www.quicknode.com/docs/polygon
+        {"url": "https://rpc-mainnet.matic.quiknode.pro", "operator": "quicknode"},
+    ],
+    "amoy": [
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/80002
+        {"url": "https://polygon-amoy-bor-rpc.publicnode.com", "operator": "publicnode"},
+        # Polygon Labs official Amoy testnet RPC — https://docs.polygon.technology/tools/rpc-endpoints/
+        {"url": "https://rpc-amoy.polygon.technology", "operator": "polygon-official"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://rpc-amoy.polygon.technology/'
 FULLNODE_URL = "http://polygon:8545"

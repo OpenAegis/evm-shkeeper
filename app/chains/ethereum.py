@@ -4,6 +4,25 @@ WALLET_ALIASES = ()
 CHAIN_NAME = "ethereum"
 
 DB_NAME = "ethereum-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls (batched eth_getBlockByNumber
+# full transactions + eth_getLogs Transfer scan); evidence, including rejected
+# and measured-dead candidates, in docs/rpc-endpoints.md.
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # PublicNode (Allnodes) free public endpoint — listed on https://chainlist.org/chain/1
+        {"url": "https://ethereum-rpc.publicnode.com", "operator": "publicnode"},
+        # Flashbots Protect public RPC — https://docs.flashbots.net/flashbots-protect/quick-start
+        {"url": "https://rpc.flashbots.net", "operator": "flashbots"},
+    ],
+    "sepolia": [
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/11155111
+        {"url": "https://ethereum-sepolia-rpc.publicnode.com", "operator": "publicnode"},
+        # ethPandaOps (Ethereum Foundation DevOps) public testnet RPC — https://ethpandaops.io
+        {"url": "https://rpc.sepolia.ethpandaops.io", "operator": "ethpandaops"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://eth-sepolia-testnet.api.pocket.network'
 FULLNODE_URL = "http://ethereum:8545"
