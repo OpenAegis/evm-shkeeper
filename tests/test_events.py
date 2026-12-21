@@ -71,11 +71,100 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ), patch("app.events.verify_incoming_payment", return_value=True):
+        ), patch("app.events.verify_incoming_payment", return_value=True), patch(
+            "app.events.trace_internal_transfers",
+            return_value={our_addr.lower(): 10**18},
+        ):
             process_internal_transactions(
                 block, accounts, token_addresses=[], block_txs=[]
             )
         notify.assert_called_once_with("ETH", "dededededededededededededededededededededededededededededededede")
+
+    @patch("app.events.walletnotify_shkeeper")
+    def test_calldata_without_trace_delivery_not_notified(self, notify):
+        """H1: tx.input is attacker-controlled — an address appearing in
+        calldata with no trace-proven value delivery must never notify."""
+        our_addr = "0x" + "ab" * 20
+        accounts = {our_addr}
+        block = {
+            "number": 100,
+            "transactions": [
+                {
+                    "from": "0x" + "11" * 20,
+                    "to": "0x" + "22" * 20,
+                    "input": "0x" + "00" * 10 + our_addr[2:],
+                    "hash": MagicMock(hex=lambda: "0x" + "de" * 32),
+                },
+            ],
+        }
+        with patch.dict(
+            "app.events.config",
+            {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
+        ), patch("app.events.verify_incoming_payment", return_value=True), patch(
+            "app.events.trace_internal_transfers",
+            return_value={"0x" + "99" * 20: 10**18},
+        ):
+            process_internal_transactions(block, accounts, [], [])
+        notify.assert_not_called()
+
+    @patch("app.events.walletnotify_shkeeper")
+    def test_trace_failure_fail_closed(self, notify):
+        """H1 fail-closed: when debug_traceTransaction errors, the internal
+        transfer is NOT credited — no fallback to trusting calldata."""
+        our_addr = "0x" + "ab" * 20
+        accounts = {our_addr}
+        block = {
+            "number": 100,
+            "transactions": [
+                {
+                    "from": "0x" + "11" * 20,
+                    "to": "0x" + "22" * 20,
+                    "input": "0x" + "00" * 10 + our_addr[2:],
+                    "hash": MagicMock(hex=lambda: "0x" + "de" * 32),
+                },
+            ],
+        }
+        with patch.dict(
+            "app.events.config",
+            {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
+        ), patch("app.events.verify_incoming_payment", return_value=True) as verify, patch(
+            "app.events.trace_internal_transfers",
+            side_effect=RuntimeError("method not available"),
+        ):
+            process_internal_transactions(block, accounts, [], [])
+        notify.assert_not_called()
+        verify.assert_not_called()
+
+    @patch("app.events.walletnotify_shkeeper")
+    def test_verification_receives_internal_recipient(self, notify):
+        """The verification gate must re-verify internal transfers as
+        trace-attributed internal deliveries, not plain native transfers."""
+        our_addr = "0x" + "ab" * 20
+        accounts = {our_addr}
+        block = {
+            "number": 100,
+            "transactions": [
+                {
+                    "from": "0x" + "11" * 20,
+                    "to": "0x" + "22" * 20,
+                    "input": "0x" + "00" * 10 + our_addr[2:],
+                    "hash": MagicMock(hex=lambda: "0x" + "de" * 32),
+                },
+            ],
+        }
+        with patch.dict(
+            "app.events.config",
+            {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
+        ), patch(
+            "app.events.verify_incoming_payment", return_value=True
+        ) as verify, patch(
+            "app.events.trace_internal_transfers",
+            return_value={our_addr.lower(): 5 * 10**17},
+        ):
+            process_internal_transactions(block, accounts, [], [])
+        verify.assert_called_once_with(
+            "ETH", "0x" + "de" * 32, our_addr, internal_recipient=our_addr
+        )
 
     @patch("app.events.walletnotify_shkeeper")
     def test_skipped_when_disabled(self, notify):
@@ -181,13 +270,18 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ), patch("app.events.verify_incoming_payment", return_value=True):
+        ), patch("app.events.verify_incoming_payment", return_value=True), patch(
+            "app.events.trace_internal_transfers",
+            return_value={our_addr.lower(): 10**18},
+        ):
             process_internal_transactions(block, accounts, [], [])
         notify.assert_called_once_with("ETH", "cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca")
 
     @patch("app.events.walletnotify_shkeeper")
     def test_dedup_internal_within_block(self, notify):
-        """Only one notification per address per block."""
+        """H2: two distinct internal transfers paying the same address in one
+        block are attributed per transaction — both are reported (the
+        notification layer dedups per (symbol, txid), never per address)."""
         our_addr = "0x" + "ab" * 20
         accounts = {our_addr}
         input_data = "0x" + "00" * 10 + our_addr[2:]
@@ -211,12 +305,18 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ), patch("app.events.verify_incoming_payment", return_value=True):
+        ), patch("app.events.verify_incoming_payment", return_value=True), patch(
+            "app.events.trace_internal_transfers",
+            return_value={our_addr.lower(): 10**18},
+        ):
             process_internal_transactions(block, accounts, [], [])
-        notify.assert_called_once_with("ETH", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert notify.call_count == 2
+        txids = sorted(call.args[1] for call in notify.call_args_list)
+        assert txids == sorted(["a" * 64, "b" * 64])
 
 
 class TestLogLoop:
+    @patch("app.events._load_last_block_hash", return_value=(None, None))
     @patch("app.events._save_last_block")
     @patch("app.events.process_token_transfers")
     @patch("app.events.process_internal_transactions")
@@ -258,6 +358,7 @@ class TestLogLoop:
         assert batch.add.call_count == 8  # head=10, lag=2 → scan blocks 1..8 only
         assert mock_chain_head.call_count >= 1
 
+    @patch("app.events._load_last_block_hash", return_value=(None, None))
     @patch("app.events._save_last_block")
     @patch("app.events.process_token_transfers")
     @patch("app.events.process_internal_transactions")
@@ -301,6 +402,8 @@ def _scan_block(number):
 def scan_env(monkeypatch):
     monkeypatch.setitem(events.config, "BLOCK_SCANNER_BATCH_SIZE", 3)
     monkeypatch.setitem(events.config, "BLOCK_SCAN_LAG", 2)
+    monkeypatch.setitem(events.config, "VERIFICATION_MIN_CONFIRMATIONS", 2)
+    monkeypatch.setattr(events, "_load_last_block_hash", lambda: (None, None))
     monkeypatch.setattr(events, "get_all_accounts", lambda: set())
     monkeypatch.setattr(events, "_token_contracts", lambda _: {"contract": ["token"]})
     with patch("app.create_app"), patch.object(events, "w3"), patch.object(events.time, "sleep", side_effect=InterruptedError):
@@ -343,8 +446,10 @@ def test_scanner_retries_from_saved_cursor_after_partial_logs(scan_env):
 
 def test_scanner_rereads_head_after_switching_sources(scan_env):
     events.time.sleep.side_effect = [None, None, InterruptedError]
+    events.w3.eth.get_block.return_value = _scan_block(4)
     with (
         patch.object(events, "chain_head", side_effect=[10, 6, 9]) as head,
+        patch.object(events, "_load_last_block_hash", return_value=(4, "4")),
         patch.object(events, "_get_scan_blocks", side_effect=[
             RPCScanEndpointChanged, [_scan_block(n) for n in range(5, 8)],
         ]) as blocks,
@@ -355,10 +460,32 @@ def test_scanner_rereads_head_after_switching_sources(scan_env):
         with pytest.raises(InterruptedError):
             log_loop(4, 6)
         assert head.call_count == 3
+        assert [call.args for call in events.w3.eth.get_block.call_args_list] == [(4,)] * 3
         assert [call.args for call in blocks.call_args_list] == [(5, 7), (5, 7)]
-        assert [call.args[1] for call in save.call_args_list] == [7]
+        assert [call.args[1:] for call in save.call_args_list] == [(7, "7")]
         assert [call.args[0]["number"] for call in native.call_args_list] == [5, 6, 7]
         assert [call.args for call in events.time.sleep.call_args_list] == [(6,)] * 3
+
+
+@pytest.mark.parametrize("anchor_block, error", [
+    (None, "did not return scan anchor"),
+    (_scan_block(4), "different forks"),
+])
+def test_scanner_does_not_advance_without_valid_anchor(scan_env, anchor_block, error):
+    events.w3.eth.get_block.return_value = anchor_block
+    blocks = [{**_scan_block(5), "parentHash": "other fork"}, _scan_block(6), _scan_block(7)]
+    with (
+        patch.object(events, "chain_head", return_value=9),
+        patch.object(events, "_load_last_block_hash", return_value=(4, "4")),
+        patch.object(events, "_get_scan_blocks", return_value=blocks),
+        patch.object(events, "_get_transfer_logs", return_value=[]),
+        patch.object(events, "_save_last_block") as save,
+        patch.object(events, "process_block") as native,
+    ):
+        with pytest.raises(RuntimeError, match=error):
+            log_loop(4, 6)
+        save.assert_not_called()
+        native.assert_not_called()
 
 
 @pytest.mark.parametrize("blocks, logs, error", [
@@ -502,7 +629,98 @@ class TestVerificationGateScanner:
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
         ), patch("app.events.verify_incoming_payment", return_value=False), patch(
+            "app.events.trace_internal_transfers",
+            return_value={our_addr.lower(): 10**18},
+        ), patch(
             "app.events.notify_tx"
         ) as notify:
             process_internal_transactions(block, {our_addr}, [], [])
         notify.assert_not_called()
+
+
+class TestReorgRollbackAndPendingCompensation:
+    """H3 (reorg rollback & confirmation floor) and M3 (daemon-thread
+    abandoned-claim compensation)."""
+
+    def test_reorg_detected_rewinds_cursor(self, sqlite_app):
+        from app.events import (
+            _load_last_block_hash,
+            _save_last_block,
+            detect_and_rollback_reorg,
+        )
+        from app.models import Settings, db
+
+        db.session.add(Settings(name="last_block", value="200"))
+        db.session.commit()
+        _save_last_block(sqlite_app, 200, "0x" + "aa" * 32)
+
+        with patch("app.events.w3") as mock_w3, patch.dict(
+            "app.events.config", {"REORG_LOOKBACK_BLOCKS": 12}
+        ):
+            mock_w3.eth.get_block.return_value = {"hash": "0x" + "bb" * 32}
+            new_cursor, anchor = detect_and_rollback_reorg(sqlite_app, 200)
+
+        assert new_cursor == 188
+        assert anchor is None
+        assert _load_last_block_hash() == (None, None)
+        row = Settings.query.filter_by(name="last_block").first()
+        assert row.value == "188"
+
+    def test_no_reorg_keeps_cursor(self, sqlite_app):
+        from app.events import (
+            _load_last_block_hash,
+            _save_last_block,
+            detect_and_rollback_reorg,
+        )
+        from app.models import Settings, db
+
+        db.session.add(Settings(name="last_block", value="200"))
+        db.session.commit()
+        _save_last_block(sqlite_app, 200, "0x" + "aa" * 32)
+        assert _load_last_block_hash() == (200, "0x" + "aa" * 32)
+
+        with patch("app.events.w3") as mock_w3:
+            mock_w3.eth.get_block.return_value = {"hash": "0x" + "aa" * 32}
+            new_cursor, anchor = detect_and_rollback_reorg(sqlite_app, 200)
+
+        assert new_cursor == 200
+        assert anchor == "0x" + "aa" * 32
+
+    def test_effective_min_confirmations_takes_max(self):
+        from app.events import _effective_min_confirmations
+
+        with patch.dict(
+            "app.events.config",
+            {"BLOCK_SCAN_LAG": 12, "VERIFICATION_MIN_CONFIRMATIONS": 6},
+        ):
+            assert _effective_min_confirmations() == 12
+        with patch.dict(
+            "app.events.config",
+            {"BLOCK_SCAN_LAG": 4, "VERIFICATION_MIN_CONFIRMATIONS": 15},
+        ):
+            assert _effective_min_confirmations() == 15
+
+    def test_retry_pending_notifications_compensates_abandoned_claim(self, sqlite_app):
+        from datetime import datetime, timedelta
+        from app.events import retry_pending_notifications
+        from app.models import TxNotifications, db
+
+        stale_ts = datetime.utcnow() - timedelta(seconds=120)
+        db.session.add(
+            TxNotifications(
+                symbol="ETH",
+                txid="ab" * 32,
+                source="alchemy-webhook",
+                status="pending",
+                claimed_at=stale_ts,
+            )
+        )
+        db.session.commit()
+
+        with patch("app.events.walletnotify_shkeeper", return_value=True) as notify:
+            retried = retry_pending_notifications()
+
+        assert retried == 1
+        notify.assert_called_once()
+        row = TxNotifications.query.filter_by(symbol="ETH", txid="ab" * 32).first()
+        assert row.status == "done"

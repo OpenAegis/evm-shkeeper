@@ -53,7 +53,7 @@ _coin_defaults = _chain.DEFAULTS
 _COIN_NETWORK = detect_network(_chain)
 
 
-def resolve_fullnode_endpoints(chain, network):
+def resolve_fullnode_endpoints(chain, network, min_operators=None):
     """Resolve the ordered list of RPC endpoints for the active chain/network.
 
     Priority:
@@ -64,28 +64,56 @@ def resolve_fullnode_endpoints(chain, network):
        failover/verification sources, so scanning and verification survive an
        outage of the primary source. URLs already attributed in the chain's
        PUBLIC_ENDPOINTS keep their operator label.
+
+    Fail-fast safety gate: requires at least ``min_operators`` (default 2)
+    distinct operators unless ``ALLOW_SINGLE_OPERATOR_RPC=true`` is
+    explicitly opted into (e.g., local dev / single-node testnet).
     """
+    if min_operators is None:
+        min_operators = int(os.environ.get("VERIFICATION_MIN_OPERATORS", "2"))
+
     env_multi = os.environ.get("FULLNODE_URLS")
     if env_multi:
         endpoints = parse_endpoints_env(env_multi)
-        if endpoints:
-            return endpoints
-        raise ValueError("FULLNODE_URLS is set but contains no valid endpoint")
+        if not endpoints:
+            raise ValueError("FULLNODE_URLS is set but contains no valid endpoint")
+    else:
+        primary = _env_first("FULLNODE_URL", default=chain.FULLNODE_URL)
+        known = {}
+        for entries in getattr(chain, "PUBLIC_ENDPOINTS", {}).values():
+            for entry in entries:
+                known[entry["url"]] = entry["operator"]
 
-    primary = _env_first("FULLNODE_URL", default=chain.FULLNODE_URL)
-    known = {}
-    for endpoints in getattr(chain, "PUBLIC_ENDPOINTS", {}).values():
-        for entry in endpoints:
-            known[entry["url"]] = entry["operator"]
+        endpoints = [(primary, known.get(primary, primary))]
+        for entry in getattr(chain, "PUBLIC_ENDPOINTS", {}).get(network, []):
+            if entry["url"] != primary:
+                endpoints.append((entry["url"], entry["operator"]))
 
-    merged = [(primary, known.get(primary, primary))]
-    for entry in getattr(chain, "PUBLIC_ENDPOINTS", {}).get(network, []):
-        if entry["url"] != primary:
-            merged.append((entry["url"], entry["operator"]))
-    return merged
+    distinct_operators = {operator for _url, operator in endpoints}
+    if (
+        len(distinct_operators) < min_operators
+        and not _env_bool("ALLOW_SINGLE_OPERATOR_RPC", default=False)
+    ):
+        raise ValueError(
+            f"Configured RPC endpoints belong to only {len(distinct_operators)} "
+            f"independent operator(s), fewer than required {min_operators}; "
+            "refusing to start scanner without multi-source verification. "
+            "Configure FULLNODE_URLS with endpoints from at least "
+            f"{min_operators} independent operators (or set "
+            "ALLOW_SINGLE_OPERATOR_RPC=true only for non-production dev)."
+        )
+    return endpoints
 
 
 _FULLNODE_ENDPOINTS = resolve_fullnode_endpoints(_chain, _COIN_NETWORK)
+_CHAIN_MIN_CONFIRMATIONS = int(_coin_defaults.get("MIN_CONFIRMATIONS", 12))
+_VERIFICATION_MIN_CONFIRMATIONS = int(
+    os.environ.get("VERIFICATION_MIN_CONFIRMATIONS", str(_CHAIN_MIN_CONFIRMATIONS))
+)
+_BLOCK_SCAN_LAG = max(
+    int(os.environ.get("BLOCK_SCAN_LAG", str(_CHAIN_MIN_CONFIRMATIONS))),
+    _VERIFICATION_MIN_CONFIRMATIONS,
+)
 
 config = {
     "CHAIN_NAME": _chain.CHAIN_NAME,
@@ -103,9 +131,7 @@ config = {
         os.environ.get("VERIFICATION_MIN_OPERATORS", "2")
     ),
     "VERIFICATION_TIMEOUT": int(os.environ.get("VERIFICATION_TIMEOUT", "20")),
-    "VERIFICATION_MIN_CONFIRMATIONS": int(
-        os.environ.get("VERIFICATION_MIN_CONFIRMATIONS", "1")
-    ),
+    "VERIFICATION_MIN_CONFIRMATIONS": _VERIFICATION_MIN_CONFIRMATIONS,
     "VERIFICATION_RECHECK_EVERY_BLOCKS": int(
         os.environ.get("VERIFICATION_RECHECK_EVERY_BLOCKS", "50")
     ),
@@ -158,7 +184,10 @@ config = {
             default=_coin_defaults["BLOCK_SCANNER_BATCH_SIZE"],
         )
     ),
-    "BLOCK_SCAN_LAG": int(os.environ.get("BLOCK_SCAN_LAG", 2)),
+    "BLOCK_SCAN_LAG": _BLOCK_SCAN_LAG,
+    "REORG_LOOKBACK_BLOCKS": int(
+        os.environ.get("REORG_LOOKBACK_BLOCKS", str(max(_BLOCK_SCAN_LAG, 12)))
+    ),
     "ENABLE_INTERNAL_TX_SCAN": _env_bool(
         "ENABLE_INTERNAL_TX_SCAN",
         default=_coin_defaults["ENABLE_INTERNAL_TX_SCAN"],
@@ -199,16 +228,6 @@ config = {
         "QUICKNODE_STREAMS_SECURITY_TOKEN", ""
     ),
 }
-
-if len({operator for _url, operator in _FULLNODE_ENDPOINTS}) < 2:
-    import logging
-
-    logging.getLogger("app.config").error(
-        "Configured RPC endpoints belong to fewer than 2 independent operators; "
-        "incoming payments CANNOT be multi-source verified — every deposit "
-        "will go to manual review. Configure FULLNODE_URLS with endpoints "
-        "from at least 2 independent operators."
-    )
 
 
 def get_min_token_transfer_threshold(symbol):

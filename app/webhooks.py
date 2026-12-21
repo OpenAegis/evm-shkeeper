@@ -58,17 +58,23 @@ def token_contract_index():
     return index
 
 
-def _notify(symbol, txid, source, recipient=None, token_contract=None):
+def _notify(symbol, txid, source, recipient=None, token_contract=None,
+            internal_recipient=None):
     """Gate a webhook-reported deposit through multi-source verification.
 
     The funds-safety rule applies to every deposit path, not only the
     scanner: a pushed deposit is auto-processed only when independent RPC
-    operators confirm it on-chain; otherwise it goes to manual review.
+    operators confirm it on-chain with the same effective confirmation depth
+    the scanner uses (max(BLOCK_SCAN_LAG, VERIFICATION_MIN_CONFIRMATIONS));
+    otherwise it goes to manual review. Webhooks therefore cannot outpace
+    the block-scan confirmation protection into crediting.
     """
-    if recipient is not None and not verify_incoming_payment(
-        symbol, txid, recipient, token_contract=token_contract
-    ):
-        return False
+    if recipient is not None:
+        kwargs = {"token_contract": token_contract}
+        if internal_recipient is not None:
+            kwargs["internal_recipient"] = internal_recipient
+        if not verify_incoming_payment(symbol, txid, recipient, **kwargs):
+            return False
     return notify_tx(
         symbol,
         txid,
@@ -78,12 +84,25 @@ def _notify(symbol, txid, source, recipient=None, token_contract=None):
 
 
 def _dispatch(app, target, payload, name):
+    """Process a verified webhook payload on a daemon worker thread.
+
+    Failures inside the worker are NOT terminal: `handle_*` notifications go
+    through `notify_tx`, whose (symbol, txid) claim row persists as
+    ``pending`` when the worker dies or delivery is incomplete, and the
+    scanner's `retry_pending_notifications` compensation pass re-delivers
+    them. That is the queueing layer daemon threads alone cannot provide
+    (they are discarded silently at interpreter shutdown).
+    """
     def run():
         with app.app_context():
             try:
                 target(payload)
             except Exception:
-                logger.exception("%s webhook processing failed", name)
+                logger.exception(
+                    "%s webhook processing failed; pending claims are "
+                    "re-delivered by the scanner compensation pass",
+                    name,
+                )
             finally:
                 db.session.remove()
 
@@ -167,7 +186,7 @@ def handle_alchemy_event(payload):
     notified = []
     fired = set()
 
-    def fire(symbol, txid, recipient, token_contract=None):
+    def fire(symbol, txid, recipient, token_contract=None, internal=False):
         pair = (symbol, txid)
         if pair not in fired and _notify(
             symbol,
@@ -175,6 +194,7 @@ def handle_alchemy_event(payload):
             "alchemy-webhook",
             recipient=recipient,
             token_contract=token_contract,
+            internal_recipient=recipient if internal else None,
         ):
             fired.add(pair)
             notified.append(pair)
@@ -192,7 +212,12 @@ def handle_alchemy_event(payload):
         if not to_addr or to_addr not in accounts:
             continue
         category = item.get("category") or ""
-        if category in ("external", "internal"):
+        if category == "internal":
+            # Provider-reported internal transfers must pass the same
+            # trace-proven value-delivery check as scanner-discovered ones:
+            # the pushed payload itself is only an unverified hint.
+            fire(coin, txid, to_addr, internal=True)
+        elif category == "external":
             fire(coin, txid, to_addr)
         elif category in ("token", "erc20", "erc721", "erc1155"):
             contract = (item.get("rawContract") or {}).get("address") or ""

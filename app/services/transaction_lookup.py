@@ -3,6 +3,7 @@ from typing import Any, Optional
 
 from ..config import config
 from ..logging import logger
+from ..rpc import scrub_text, trace_internal_transfers
 from ..token import Token, get_all_accounts
 from ..utils import tx_input_hex
 
@@ -30,16 +31,6 @@ def resolve_transaction_direction(
     if from_known:
         return from_addr, "send"
     return None, None
-
-
-def _token_contract_addresses(network: str) -> list[str]:
-    from ..config import iter_token_contracts
-
-    addresses = []
-    for token in config["TOKENS"][network]:
-        for entry in iter_token_contracts(token):
-            addresses.append(entry["contract_address"])
-    return addresses
 
 
 class TransactionLookupService:
@@ -79,7 +70,7 @@ class TransactionLookupService:
                 transaction, txid, coin_symbol, known_accounts
             )
         except Exception as exc:
-            logger.warning({"status": "error", "msg": str(exc)})
+            logger.warning({"status": "error", "msg": scrub_text(exc)})
             return []
 
     def _regular_coin_transaction(
@@ -112,154 +103,61 @@ class TransactionLookupService:
             txid,
             txid,
         )
-        block_num = int(transaction["blockNumber"])
-        block_eth_tx_addrs = self._block_eth_tx_addresses(block_num, known_accounts)
-        logger.warning(
-            "Regular %s transactions to our addresses in %s block: %s",
-            coin_symbol,
-            block_num,
-            block_eth_tx_addrs,
-        )
-
-        related_internal_addr = self._related_internal_addresses(
-            transaction,
-            txid,
-            block_num,
-            known_accounts,
-            block_eth_tx_addrs,
-            coin_symbol,
-        )
-        if not related_internal_addr:
+        # Amount attribution is per-transaction, taken from the transaction's
+        # own execution trace (callTracer). Block-level balance deltas must
+        # NOT be used: a same-block drain of the same deposit address would
+        # cancel the real deposit out (net delta ≈ 0) or several deposits in
+        # one block would be merged into one inflated amount.
+        tx_input = tx_input_hex(transaction)
+        candidates = [
+            acc_addr
+            for acc_addr in known_accounts
+            if len(acc_addr) > 2 and acc_addr[2:].lower() in tx_input
+        ]
+        if not candidates:
             logger.warning("Did not find any related addresses in tx %s", txid)
             return {
                 "status": "error",
                 "msg": "txid is not related to any known address",
             }
 
-        logger.warning("Found internal transactions to %s", related_internal_addr)
-        clear_addresses = self._exclusive_internal_addresses(
-            transaction,
-            txid,
-            block_num,
-            related_internal_addr,
-        )
-        related_transactions = self._internal_amounts_for_addresses(
-            clear_addresses,
-            block_num,
-            transaction,
-        )
-        if not related_transactions:
+        try:
+            transfers = trace_internal_transfers(self.w3, txid)
+        except Exception as exc:
             logger.warning(
-                "There is not any transactions with amount > 0, respond with empty list"
+                "Internal trace unavailable for tx %s: %s",
+                txid,
+                scrub_text(f"{type(exc).__name__}: {exc}"),
             )
-        return related_transactions
+            return {
+                "status": "error",
+                "msg": "internal transfer trace unavailable, cannot verify amount",
+            }
 
-    def _block_eth_tx_addresses(self, block_num: int, known_accounts: set) -> list:
-        block = self.w3.eth.get_block(block_num, True)
-        block_eth_tx_addrs = []
-        for tr in block.transactions:
-            if tr["to"] in known_accounts or tr["from"] in known_accounts:
-                block_eth_tx_addrs.append(tr["to"])
-                block_eth_tx_addrs.append(tr["from"])
-        return block_eth_tx_addrs
-
-    def _related_internal_addresses(
-        self,
-        transaction,
-        txid: str,
-        block_num: int,
-        known_accounts: set,
-        block_eth_tx_addrs: list,
-        coin_symbol: str,
-    ) -> list:
-        related_internal_addr = []
-        tx_input = tx_input_hex(transaction)
-
-        for acc_addr in known_accounts:
-            if acc_addr[2:].lower() not in tx_input:
-                continue
-            if acc_addr not in block_eth_tx_addrs:
-                related_internal_addr.append(acc_addr)
-                continue
-            logger.warning(
-                "Found internal transaction to %s but skip it because there was "
-                "already a regular %s transaction to %s in %s block",
-                acc_addr,
-                coin_symbol,
-                acc_addr,
-                block_num,
-            )
-        return related_internal_addr
-
-    def _exclusive_internal_addresses(
-        self,
-        transaction,
-        txid: str,
-        block_num: int,
-        related_internal_addr: list,
-    ) -> set:
-        token_addresses = _token_contract_addresses(config["CURRENT_NETWORK"])
-        addresses_in_another_txs = []
-        block = self.w3.eth.get_block(block_num, True)
-
-        logger.warning(
-            "Checking block for another internal txs to related addresses"
+        confirmations = max(
+            0, int(self.w3.eth.block_number) - int(transaction["blockNumber"])
         )
-        for tr in block.transactions:
-            tr_input = tx_input_hex(tr)
-            if (
-                len(tr_input) <= 6
-                or tr["to"] in token_addresses
-                or tr["hash"].hex() == txid
-            ):
-                continue
-            for addr in related_internal_addr:
-                if addr[2:].lower() in tr_input:
-                    logger.warning(
-                        "Found another internal transaction %s to our address %s "
-                        "in the same block, skip it!",
-                        tr["hash"].hex(),
-                        addr,
-                    )
-                    addresses_in_another_txs.append(addr)
-
-        clear_addresses = set(related_internal_addr) - set(addresses_in_another_txs)
-        if not clear_addresses:
-            logger.warning(
-                "No addresses are exclusively associated with the requested "
-                "transaction in this block; return an empty list"
-            )
-        return clear_addresses
-
-    def _internal_amounts_for_addresses(
-        self,
-        addresses: set,
-        block_num: int,
-        transaction,
-    ) -> list:
         related_transactions = []
-        confirmations = int(self.w3.eth.block_number) - int(
-            transaction["blockNumber"]
-        )
-
-        for acc_addr in addresses:
-            balance_before = Decimal(
-                self.w3.from_wei(
-                    self.w3.eth.get_balance(acc_addr, block_num - 1),
-                    "ether",
+        for acc_addr in candidates:
+            delivered_wei = transfers.get(acc_addr.lower(), 0)
+            if delivered_wei <= 0:
+                logger.warning(
+                    "tx %s mentions %s in calldata but the trace shows no "
+                    "value delivery to it — not crediting",
+                    txid,
+                    acc_addr,
                 )
-            )
-            balance_after = Decimal(
-                self.w3.from_wei(
-                    self.w3.eth.get_balance(acc_addr, block_num),
-                    "ether",
-                )
-            )
-            amount = balance_after - balance_before
+                continue
+            amount = Decimal(self.w3.from_wei(delivered_wei, "ether"))
             if amount > 0:
                 related_transactions.append(
                     [acc_addr, amount, confirmations, "receive"]
                 )
+
+        if not related_transactions:
+            logger.warning(
+                "There is not any transactions with amount > 0, respond with empty list"
+            )
         return related_transactions
 
     def _lookup_token_transaction(
