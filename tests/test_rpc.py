@@ -7,6 +7,7 @@ connection refused, HTTP 429/500, batch 400, rate-limit RPC errors.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -38,6 +39,7 @@ class RPCStub:
         self.block_batch = False
         self.max_batch_size = None
         self.max_log_range = None
+        self.log_limit_addresses = None
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
         self.head = 1000
@@ -80,6 +82,15 @@ class RPCStub:
                         result = {"number": req["params"][0], "transactions": []}
                     elif method == "eth_getLogs":
                         query = req["params"][0]
+                        addresses = query.get("address", [])
+                        if outer.log_limit_addresses is not None and (
+                            len(addresses) > 1 or outer.log_limit_addresses.intersection(addresses)
+                        ):
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": req.get("id"),
+                                "error": {"code": -32005, "message": "query returned more than 10000 results"},
+                            }
                         size = int(query["toBlock"], 16) - int(query["fromBlock"], 16) + 1
                         if outer.max_log_range is not None and size > outer.max_log_range:
                             return {
@@ -249,6 +260,42 @@ class TestFailover:
         assert not backup.requests
         assert [[item["params"] for item in batch] for batch in limited.requests[1:]] == [
             [["0x64", True], ["0x65", True]], [["0x64", True]], [["0x65", True]],
+        ]
+
+    @pytest.mark.parametrize("single_contract_over_limit", [False, True])
+    def test_scan_splits_single_block_logs_by_contract(self, stubs, monkeypatch, single_contract_over_limit):
+        limited, backup = stubs(), stubs()
+        first, second = ["0x" + digit * 40 for digit in ("1", "2")]
+        limited.log_limit_addresses = {second} if single_contract_over_limit else set()
+        backup.log_limit_addresses = limited.log_limit_addresses
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        monkeypatch.setattr(events, "w3", w3)
+        monkeypatch.setattr("app.create_app", Mock())
+        monkeypatch.setattr(events, "_token_contracts", lambda _: {first: ["A"], second: ["B"]})
+        monkeypatch.setattr(events, "get_all_accounts", set)
+        monkeypatch.setattr(events, "_get_scan_blocks", lambda start, end: [{"number": end, "hash": end}])
+        monkeypatch.setitem(events.config, "BLOCK_SCAN_LAG", 2)
+        monkeypatch.setitem(events.config, "VERIFICATION_RECHECK_EVERY_BLOCKS", 100)
+        monkeypatch.setattr(events, "time", Mock(sleep=Mock(side_effect=InterruptedError)))
+        save, native = Mock(), Mock()
+        monkeypatch.setattr(events, "_save_last_block", save)
+        monkeypatch.setattr(events, "process_block", native)
+
+        if single_contract_over_limit:
+            with pytest.raises(RPCRequestTooLarge):
+                events.log_loop(997, 6)
+            save.assert_not_called()
+            native.assert_not_called()
+        else:
+            with pytest.raises(InterruptedError):
+                events.log_loop(997, 6)
+            assert save.call_args.args[1] == 998
+            native.assert_called_once()
+            assert not backup.requests
+
+        assert [req["params"][0] for req in limited.requests if req["method"] == "eth_getLogs"] == [
+            {"fromBlock": "0x3e6", "toBlock": "0x3e6", "address": addresses, "topics": [events.TRANSFER_TOPIC]}
+            for addresses in ([first, second], [first], [second])
         ]
 
     def test_scan_discards_response_if_serving_endpoint_changes(self, stubs):

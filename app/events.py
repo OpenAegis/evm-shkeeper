@@ -483,14 +483,21 @@ def _get_scan_blocks(start, end):
 def _get_transfer_logs(addresses, start, end):
     if not addresses:
         return []
+    query = {
+        "fromBlock": start, "toBlock": end,
+        "address": addresses, "topics": [TRANSFER_TOPIC],
+    }
     try:
-        return w3.eth.get_logs({
-            "fromBlock": start, "toBlock": end,
-            "address": addresses, "topics": [TRANSFER_TOPIC],
-        })
+        return w3.eth.get_logs(query)
     except RPCRequestTooLarge:
         if start == end:
-            raise
+            if len(addresses) == 1:
+                raise
+            return [
+                log
+                for address in addresses
+                for log in w3.eth.get_logs({**query, "address": [address]})
+            ]
         middle = (start + end) // 2
         return _get_transfer_logs(addresses, start, middle) + _get_transfer_logs(addresses, middle + 1, end)
 

@@ -91,7 +91,10 @@ def _can_split_scan_request(method, request_data):
         return True
     if method == "eth_getLogs":
         query = json.loads(request_data)["params"][0]
-        return query.get("fromBlock") != query.get("toBlock")
+        addresses = query.get("address")
+        return query.get("fromBlock") != query.get("toBlock") or (
+            isinstance(addresses, list) and len(addresses) > 1
+        )
     return False
 
 

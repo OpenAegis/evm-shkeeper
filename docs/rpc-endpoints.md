@@ -35,7 +35,8 @@ The scanner still fetches every full block for native payments in one
 JSON-RPC batch, plus one `eth_getLogs` per batch for all configured ERC-20
 contracts and aliases. On an RPC size-limit error it bisects the inclusive
 range; providers rejecting block batches completely can serve individual full
-blocks. An irreducible log error leaves the cursor unchanged. The scanner
+blocks. If a single block exceeds the log limit, it tries one request per
+contract. An irreducible log error leaves the cursor unchanged. The scanner
 re-reads the head if the serving endpoint changes rather than mixing blocks
 and logs from different endpoints. It rejects missing blocks, broken parent
 links within a poll, and logs whose block hash does not match the full block.
