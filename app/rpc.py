@@ -228,6 +228,11 @@ class FailoverHTTPProvider(HTTPProvider):
             self._scan.active = False
             self._scan.endpoint = None
 
+    def mark_scan_endpoint_failed(self, reason):
+        endpoint = getattr(self._scan, "endpoint", None)
+        if endpoint is not None:
+            self._mark_failure(endpoint, reason)
+
     # ── endpoint selection ─────────────────────────────────────────────
 
     def _ordered_states(self):

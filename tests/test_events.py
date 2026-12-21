@@ -468,7 +468,7 @@ def test_scanner_rereads_head_after_switching_sources(scan_env):
 
 
 @pytest.mark.parametrize("anchor_block, error", [
-    (None, "did not return scan anchor"),
+    (None, None),
     (_scan_block(4), "different forks"),
 ])
 def test_scanner_does_not_advance_without_valid_anchor(scan_env, anchor_block, error):
@@ -482,8 +482,15 @@ def test_scanner_does_not_advance_without_valid_anchor(scan_env, anchor_block, e
         patch.object(events, "_save_last_block") as save,
         patch.object(events, "process_block") as native,
     ):
-        with pytest.raises(RuntimeError, match=error):
-            log_loop(4, 6)
+        if anchor_block is None:
+            with pytest.raises(InterruptedError):
+                log_loop(4, 6)
+            events.w3.provider.mark_scan_endpoint_failed.assert_called_once_with(
+                "RPC did not return scan anchor block 4"
+            )
+        else:
+            with pytest.raises(RuntimeError, match=error):
+                log_loop(4, 6)
         save.assert_not_called()
         native.assert_not_called()
 

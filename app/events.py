@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import ahocorasick
 import requests as rq
 from sqlalchemy.exc import IntegrityError
+from web3.exceptions import BlockNotFound
 
 from .config import config
 from .logging import logger
@@ -745,9 +746,14 @@ def detect_and_rollback_reorg(app, last_checked_block: int) -> tuple:
     if stored_number is None or stored_number != last_checked_block:
         return last_checked_block, None
 
-    block = w3.eth.get_block(last_checked_block)
+    try:
+        block = w3.eth.get_block(last_checked_block)
+    except BlockNotFound:
+        block = None
     if block is None:
-        raise RuntimeError(f"RPC did not return scan anchor block {last_checked_block}")
+        reason = f"RPC did not return scan anchor block {last_checked_block}"
+        w3.provider.mark_scan_endpoint_failed(reason)
+        raise RPCScanEndpointChanged(reason)
 
     current_hash = _block_hash_text(block["hash"])
     if current_hash == stored_hash:

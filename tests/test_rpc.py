@@ -46,6 +46,7 @@ class RPCStub:
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
         self.traces = {}  # txid -> callTracer result tree
         self.head = 1000
+        self.missing_blocks = set()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -82,7 +83,13 @@ class RPCStub:
                     elif method == "eth_blockNumber":
                         result = hex(outer.head)
                     elif method == "eth_getBlockByNumber":
-                        result = {"number": req["params"][0], "transactions": []}
+                        number = int(req["params"][0], 16)
+                        result = None if number in outer.missing_blocks else {
+                            "number": hex(number),
+                            "hash": f"0x{number:064x}",
+                            "parentHash": f"0x{max(number - 1, 0):064x}",
+                            "transactions": [],
+                        }
                     elif method == "eth_getLogs":
                         query = req["params"][0]
                         addresses = query.get("address", [])
@@ -351,6 +358,31 @@ class TestFailover:
         with w3.provider.consistent_scan():
             assert w3.eth.block_number == backup.head
         assert [request["method"] for request in backup.requests] == ["eth_getLogs", "eth_blockNumber"]
+
+    def test_scan_switches_endpoint_when_saved_anchor_is_missing(self, stubs, monkeypatch):
+        primary, backup = stubs(), stubs()
+        primary.missing_blocks = {997}
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")], cooldown=60)
+        monkeypatch.setattr(events, "w3", w3)
+        monkeypatch.setattr("app.create_app", Mock())
+        monkeypatch.setattr(events, "_token_contracts", lambda _: {})
+        monkeypatch.setattr(events, "get_all_accounts", set)
+        monkeypatch.setattr(events, "_load_last_block_hash", lambda: (997, f"{997:064x}"))
+        monkeypatch.setitem(events.config, "BLOCK_SCAN_LAG", 2)
+        monkeypatch.setitem(events.config, "VERIFICATION_MIN_CONFIRMATIONS", 2)
+        monkeypatch.setattr(events, "time", Mock(sleep=Mock(side_effect=[None, InterruptedError])))
+        save = Mock()
+        monkeypatch.setattr(events, "_save_last_block", save)
+
+        with pytest.raises(InterruptedError):
+            events.log_loop(997, 6)
+
+        assert [request["method"] for request in primary.requests] == ["eth_blockNumber", "eth_getBlockByNumber"]
+        assert [request["method"] for request in backup.requests[:2]] == ["eth_blockNumber", "eth_getBlockByNumber"]
+        assert primary.requests[1]["params"] == backup.requests[1]["params"] == ["0x3e5", False]
+        assert backup.requests[2][0]["params"] == ["0x3e6", True]
+        assert [state.url for state in w3.provider._ordered_states()] == [backup.url]
+        assert [call.args[1:] for call in save.call_args_list] == [(998, f"{998:064x}")]
 
     def test_all_endpoints_down_raises_after_trying_all(self, stubs):
         one = stubs()
