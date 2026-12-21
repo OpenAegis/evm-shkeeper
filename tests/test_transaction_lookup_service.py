@@ -133,44 +133,61 @@ class TestInternalCoinTransaction:
             "msg": "txid is not related to any known address",
         }
 
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
     @patch("app.services.transaction_lookup.tx_input_hex")
     @patch("app.services.transaction_lookup.get_all_accounts")
     @patch("app.services.transaction_lookup.config")
-    def test_internal_receive_from_balance_delta(
-        self, mock_config, mock_accounts, mock_tx_input, mock_w3, eth_config
+    def test_internal_receive_attributed_from_trace(
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
     ):
+        """H2: the credited amount comes from the transaction's own callTracer
+        attribution, never from a block-wide balance delta."""
         mock_config.__getitem__ = lambda self, key: eth_config[key]
         mock_accounts.return_value = ["0xOurWallet"]
 
         tx = {"from": "0xContract", "to": "0xContract", "value": 0, "blockNumber": 50}
         mock_w3.eth.get_transaction.return_value = tx
-
-        def tx_input_side_effect(transaction):
-            if transaction is tx:
-                return "ourwallet"  # matches 0xOurWallet[2:].lower()
-            return "00"
-
-        mock_tx_input.side_effect = tx_input_side_effect
-
-        block = MagicMock()
-        block.transactions = []
-        mock_w3.eth.get_block.return_value = block
-
-        mock_w3.eth.get_balance.side_effect = [
-            0,
-            2 * 10**18,
-        ]
+        mock_tx_input.return_value = "ourwallet"
+        mock_trace.return_value = {"0xourwallet": 2 * 10**18}
 
         service = TransactionLookupService(mock_w3)
         result = service.lookup("ETH", "0xtx1")
 
+        mock_trace.assert_called_once_with(mock_w3, "0xtx1")
         assert result == [["0xOurWallet", Decimal(2), 60, "receive"]]
 
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
+    @patch("app.services.transaction_lookup.tx_input_hex")
+    @patch("app.services.transaction_lookup.get_all_accounts")
+    @patch("app.services.transaction_lookup.config")
+    def test_same_block_drain_does_not_cancel_real_deposit(
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
+    ):
+        """H2 regression: a drain of the deposit address in the same block
+        nets the block-wide balance delta to ~zero; per-transaction trace
+        attribution must still credit the real deposit amount."""
+        mock_config.__getitem__ = lambda self, key: eth_config[key]
+        mock_accounts.return_value = ["0xOurWallet"]
+
+        tx = {"from": "0xA", "to": "0xB", "value": 0, "blockNumber": 50}
+        mock_w3.eth.get_transaction.return_value = tx
+        mock_tx_input.return_value = "ourwallet"
+        # The tx itself delivered 3 ETH to the deposit address, regardless of
+        # what other transactions in the block moved.
+        mock_trace.return_value = {"0xourwallet": 3 * 10**18}
+
+        service = TransactionLookupService(mock_w3)
+        result = service.lookup("ETH", "0xtx1")
+
+        assert result == [["0xOurWallet", Decimal(3), 60, "receive"]]
+        mock_w3.eth.get_balance.assert_not_called()
+
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
     @patch("app.services.transaction_lookup.tx_input_hex")
     @patch("app.services.transaction_lookup.get_all_accounts")
     @patch("app.services.transaction_lookup.config")
     def test_skips_zero_amount_internal(
-        self, mock_config, mock_accounts, mock_tx_input, mock_w3, eth_config
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
     ):
         mock_config.__getitem__ = lambda self, key: eth_config[key]
         mock_accounts.return_value = ["0xOurWallet"]
@@ -178,82 +195,83 @@ class TestInternalCoinTransaction:
         tx = {"from": "0xA", "to": "0xB", "value": 0, "blockNumber": 50}
         mock_w3.eth.get_transaction.return_value = tx
         mock_tx_input.return_value = "ourwallet"
-
-        block = MagicMock()
-        block.transactions = []
-        mock_w3.eth.get_block.return_value = block
-        mock_w3.eth.get_balance.return_value = 10**18
+        mock_trace.return_value = {"0xourwallet": 0}
 
         service = TransactionLookupService(mock_w3)
         result = service.lookup("ETH", "0xtx1")
 
         assert result == []
 
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
     @patch("app.services.transaction_lookup.tx_input_hex")
     @patch("app.services.transaction_lookup.get_all_accounts")
     @patch("app.services.transaction_lookup.config")
-    def test_skips_address_when_regular_tx_in_same_block(
-        self, mock_config, mock_accounts, mock_tx_input, mock_w3, eth_config
+    def test_calldata_mention_without_trace_delivery_not_credited(
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
     ):
+        """H1: calldata containing the deposit address proves nothing — only
+        trace-proven value delivery counts."""
         mock_config.__getitem__ = lambda self, key: eth_config[key]
         mock_accounts.return_value = ["0xOurWallet"]
 
         tx = {"from": "0xA", "to": "0xB", "value": 0, "blockNumber": 50}
         mock_w3.eth.get_transaction.return_value = tx
         mock_tx_input.return_value = "ourwallet"
+        mock_trace.return_value = {"0xattacker": 10**18}
 
-        regular_tx = {
-            "from": "0xX",
-            "to": "0xOurWallet",
-            "hash": MagicMock(hex=MagicMock(return_value="0xother")),
-        }
-        block = MagicMock()
-        block.transactions = [regular_tx]
-        mock_w3.eth.get_block.return_value = block
+        service = TransactionLookupService(mock_w3)
+        result = service.lookup("ETH", "0xtx1")
+
+        assert result == []
+
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
+    @patch("app.services.transaction_lookup.tx_input_hex")
+    @patch("app.services.transaction_lookup.get_all_accounts")
+    @patch("app.services.transaction_lookup.config")
+    def test_trace_unavailable_fails_closed_with_error(
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
+    ):
+        """Fail-closed: without a trace there is no amount attribution, and
+        the lookup must surface an error instead of crediting anything."""
+        mock_config.__getitem__ = lambda self, key: eth_config[key]
+        mock_accounts.return_value = ["0xOurWallet"]
+
+        tx = {"from": "0xA", "to": "0xB", "value": 0, "blockNumber": 50}
+        mock_w3.eth.get_transaction.return_value = tx
+        mock_tx_input.return_value = "ourwallet"
+        mock_trace.side_effect = RuntimeError("method not available")
 
         service = TransactionLookupService(mock_w3)
         result = service.lookup("ETH", "0xtx1")
 
         assert result == {
             "status": "error",
-            "msg": "txid is not related to any known address",
+            "msg": "internal transfer trace unavailable, cannot verify amount",
         }
 
+    @patch("app.services.transaction_lookup.trace_internal_transfers")
     @patch("app.services.transaction_lookup.tx_input_hex")
     @patch("app.services.transaction_lookup.get_all_accounts")
     @patch("app.services.transaction_lookup.config")
-    def test_excludes_address_found_in_another_tx_same_block(
-        self, mock_config, mock_accounts, mock_tx_input, mock_w3, eth_config
+    def test_second_same_block_reference_still_attributed(
+        self, mock_config, mock_accounts, mock_tx_input, mock_trace, mock_w3, eth_config
     ):
+        """H2 regression: the old block-wide exclusivity filter silently
+        dropped an address referenced by a second internal tx in the same
+        block. Per-transaction attribution credits each tx independently."""
         mock_config.__getitem__ = lambda self, key: eth_config[key]
         mock_accounts.return_value = ["0xOurWallet"]
 
         tx = {"from": "0xA", "to": "0xB", "value": 0, "blockNumber": 50}
         mock_w3.eth.get_transaction.return_value = tx
-
-        other_tx = {
-            "from": "0xX",
-            "to": "0xY",
-            "hash": MagicMock(hex=MagicMock(return_value="0xother")),
-        }
-
-        def tx_input_side_effect(tr):
-            if tr is tx:
-                return "ourwallet"
-            if tr is other_tx:
-                return "ourwallet"
-            return ""
-
-        mock_tx_input.side_effect = tx_input_side_effect
-
-        block = MagicMock()
-        block.transactions = [other_tx]
-        mock_w3.eth.get_block.return_value = block
+        mock_tx_input.return_value = "ourwallet"
+        mock_trace.return_value = {"0xourwallet": 10**18}
 
         service = TransactionLookupService(mock_w3)
         result = service.lookup("ETH", "0xtx1")
 
-        assert result == []
+        assert result == [["0xOurWallet", Decimal(1), 60, "receive"]]
+        mock_w3.eth.get_block.assert_not_called()
 
 
 class TestTokenTransaction:

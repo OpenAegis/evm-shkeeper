@@ -19,9 +19,11 @@ auto-credited.
 """
 
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 
 from eth_typing import URI
@@ -31,6 +33,41 @@ from web3.types import RPCEndpoint
 import logging
 
 logger = logging.getLogger("app.rpc")
+
+# URL-with-credentials pattern: scheme://[userinfo@]host[:port][/path][?query]
+# Used to scrub secrets embedded in endpoint URLs out of logs, exception
+# messages and anything persisted in the database (manual-review reasons).
+_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
+
+
+def sanitize_url(url):
+    """Reduce an endpoint URL to scheme + host[:port] — credentials, path and
+    query (where API keys typically live) are stripped for safe logging."""
+    try:
+        parts = urlsplit(str(url))
+    except Exception:
+        return "<redacted-url>"
+    if not parts.scheme or not parts.hostname:
+        return "<redacted-url>"
+    host = parts.hostname
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return f"{parts.scheme}://{host}/[redacted]"
+
+
+# requests/urllib3 exception messages embed only the request path after
+# "url:" (``Max retries exceeded with url: /v2/<key>``) — mask it too.
+_URL_PATH_RE = re.compile(r"(url:\s*)/[^\s\"')]+", re.IGNORECASE)
+
+
+def scrub_text(text):
+    """Replace every URL inside free text (exception messages, log lines)
+    with its sanitized form so embedded keys never leak. Full URLs are
+    reduced to scheme+host; path-only fragments after ``url:`` are masked
+    wholesale because they commonly carry API keys."""
+    cleaned = _URL_RE.sub(lambda m: sanitize_url(m.group(0)), str(text))
+    return _URL_PATH_RE.sub(r"\1[redacted-path]", cleaned)
+
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
@@ -172,8 +209,8 @@ class FailoverHTTPProvider(HTTPProvider):
                         break
         logger.warning(
             "RPC endpoint %s failed (%s), cooling down %ss",
-            state.url,
-            cause,
+            sanitize_url(state.url),
+            scrub_text(cause),
             self.cooldown_seconds,
         )
 
@@ -185,10 +222,14 @@ class FailoverHTTPProvider(HTTPProvider):
             self._registry["preferred"] = idx
 
     def endpoint_states(self):
-        """Snapshot of endpoint health, for diagnostics/tests."""
+        """Snapshot of endpoint health, for diagnostics/tests.
+
+        URLs are sanitized: operator label + host only, never path/query —
+        endpoint URLs routinely embed API keys that must not leak into
+        status output or logs."""
         return [
             {
-                "url": s.url,
+                "url": sanitize_url(s.url),
                 "operator": s.operator,
                 "fails": s.fails,
                 "cooling_down": not s.available(),
@@ -216,11 +257,12 @@ class FailoverHTTPProvider(HTTPProvider):
                 return True
         return False
 
-    def _post_with_failover(self, method, request_data):
+    def _post_with_failover(self, method, request_data, same_endpoint_retry=False):
         allow_failover = method not in _NO_FAILOVER_METHODS
         states = self._ordered_states()
         last_error = None
         attempts = states if allow_failover else states[:1]
+        retried_same = set()
         for state in attempts:
             try:
                 raw = self._request_session_manager.make_post_request(
@@ -228,8 +270,24 @@ class FailoverHTTPProvider(HTTPProvider):
                 )
             except Exception as exc:
                 last_error = exc
-                self._mark_failure(state, f"{type(exc).__name__}: {exc}")
-                continue
+                if same_endpoint_retry and id(state) not in retried_same:
+                    # One same-endpoint retry before cooling it down: a batch
+                    # must not fracture across endpoints on a transient
+                    # transport error (view-consistency).
+                    retried_same.add(id(state))
+                    try:
+                        raw = self._request_session_manager.make_post_request(
+                            URI(state.url), request_data, **self.get_request_kwargs()
+                        )
+                    except Exception as retry_exc:
+                        last_error = retry_exc
+                        self._mark_failure(
+                            state, f"{type(retry_exc).__name__}: {retry_exc}"
+                        )
+                        continue
+                else:
+                    self._mark_failure(state, f"{type(exc).__name__}: {exc}")
+                    continue
             if self._is_rate_limit_payload(raw):
                 last_error = ValueError("rate limited by endpoint")
                 self._mark_failure(state, "rate-limit RPC error")
@@ -247,11 +305,17 @@ class FailoverHTTPProvider(HTTPProvider):
     def make_batch_request(self, batch_requests):
         # Endpoint rejection of a batch (HTTP 400/413/429, timeout, 5xx) must
         # fail over as a unit — partial batches are never split.
+        # A batch is retried once on the SAME endpoint first: batches cover
+        # consecutive blocks whose view must stay consistent with the scan
+        # cursor, and mid-batch hiccups are usually transient on the serving
+        # endpoint; failover to another endpoint remains as fallback.
         self.logger.debug(
-            "Making batch request HTTP, uri: `%s`", self.endpoint_uri
+            "Making batch request HTTP, uri: `%s`", sanitize_url(self.endpoint_uri)
         )
         request_data = self.encode_batch_rpc_request(batch_requests)
-        raw_response = self._post_with_failover("__batch__", request_data)
+        raw_response = self._post_with_failover(
+            "__batch__", request_data, same_endpoint_retry=True
+        )
         response = self.decode_rpc_response(raw_response)
         if not isinstance(response, list):
             # RPC errors return only one response with the error object
@@ -290,12 +354,103 @@ class VerificationResult:
         )
 
 
-def _fetch_tx_observation(url, txid, token_contract, timeout):
+# Call types in a Geth callTracer tree that actually move native value.
+# DELEGATECALL / STATICCALL / CALLCODE never transfer ETH to ``to`` (or in
+# CALLCODE's case keep funds inside the caller's own account).
+_VALUE_CALL_TYPES = frozenset({"CALL", "CREATE", "CREATE2", "SELFDESTRUCT", "SUICIDE"})
+
+
+def _parse_hex_wei(raw):
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return 0
+    return int(text, 16) if text.startswith(("0x", "0X")) else int(text)
+
+
+def extract_internal_transfers(trace_node):
+    """Walk a ``debug_traceTransaction`` (``callTracer``) call tree and return
+    a dict ``{lowercase_recipient: total_wei}`` of *successful* value-bearing
+    transfers.
+
+    Any call frame carrying ``error`` or ``revertReason`` reverted — its
+    value transfer and all of its nested sub-calls were rolled back by the
+    EVM and are excluded.
+    """
+    totals = {}
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        if node.get("error") or node.get("revertReason"):
+            return
+        call_type = str(node.get("type") or "").upper()
+        to_addr = node.get("to")
+        value = _parse_hex_wei(node.get("value"))
+        if to_addr and value > 0 and (not call_type or call_type in _VALUE_CALL_TYPES):
+            key = str(to_addr).lower()
+            totals[key] = totals.get(key, 0) + value
+        for child in node.get("calls") or ():
+            walk(child)
+
+    walk(trace_node)
+    return totals
+
+
+def trace_internal_transfers(w3, txid):
+    """Query ``debug_traceTransaction`` with ``callTracer`` on ``w3`` and
+    return ``{lowercase_recipient: total_wei}``.
+
+    Raises on RPC/transport error or if the endpoint does not support
+    ``debug_traceTransaction`` — callers must treat trace unavailability as
+    unverified (fail-closed), NEVER as a zero-check pass.
+    """
+    txid_hex = txid if txid.startswith("0x") else "0x" + txid
+    response = w3.provider.make_request(
+        RPCEndpoint("debug_traceTransaction"),
+        [txid_hex, {"tracer": "callTracer"}],
+    )
+    if not isinstance(response, dict):
+        raise RuntimeError("invalid debug_traceTransaction response")
+    if response.get("error"):
+        err = response["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"debug_traceTransaction failed: {scrub_text(msg)}")
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError("empty debug_traceTransaction result")
+    return extract_internal_transfers(result)
+
+
+def _is_tx_not_found(exc):
+    """Return True only when ``exc`` unambiguously means the transaction is
+    absent from the node — NOT on arbitrary ValueError (JSON-RPC -32005 rate
+    limit, invalid params, decode failures, etc.)."""
+    from web3.exceptions import TransactionNotFound
+
+    if isinstance(exc, TransactionNotFound):
+        return True
+    msg = str(exc).lower()
+    return "not found" in msg or "unknown transaction" in msg
+
+
+def _fetch_tx_observation(
+    url, txid, token_contract, timeout, internal_recipient=None
+):
     """Fetch one endpoint's view of a transaction.
 
     Returns a signature tuple or raises. Signature covers recipient, amount
     and exact receipt contents so two sources can only agree when they see
     the same transaction.
+
+    When ``internal_recipient`` is set (native internal-transfer path),
+    the node is additionally queried via ``debug_traceTransaction``
+    (``callTracer``) and the transaction only counts as observed if a
+    non-reverted internal call actually delivered >0 wei to
+    ``internal_recipient``.
     """
     w3 = Web3(HTTPProvider(url, request_kwargs={"timeout": timeout}))
     txid_hex = txid if txid.startswith("0x") else "0x" + txid
@@ -306,7 +461,7 @@ def _fetch_tx_observation(url, txid, token_contract, timeout):
     try:
         tx = w3.eth.get_transaction(txid_hex)
     except Exception as exc:
-        if "not found" in str(exc).lower() or isinstance(exc, ValueError):
+        if _is_tx_not_found(exc):
             return ("absent",)
         raise
     if tx is None:
@@ -321,9 +476,23 @@ def _fetch_tx_observation(url, txid, token_contract, timeout):
     head = w3.eth.block_number
     confirmations = max(0, int(head) - int(tx["blockNumber"])) + 1
 
-    if token_contract is None:
-        # native coin transfer: recipient + value + input (input carries the
-        # recipient of internal transfers) + success flag
+    if token_contract is None and internal_recipient is not None:
+        # Internal native transfer: tx.input is attacker-controlled and proves
+        # nothing; require trace-proven value delivery to internal_recipient.
+        recipient_lower = str(internal_recipient).lower()
+        transfers = trace_internal_transfers(w3, txid_hex)
+        delivered_wei = transfers.get(recipient_lower, 0)
+        if delivered_wei <= 0:
+            return ("absent",)
+        signature = (
+            "internal",
+            recipient_lower,
+            int(delivered_wei),
+            int(receipt["status"]),
+            confirmations,
+        )
+    elif token_contract is None:
+        # Direct native coin transfer: recipient + value + success flag
         signature = (
             "native",
             str(tx["to"]).lower() if tx["to"] else None,
@@ -361,6 +530,46 @@ def _fetch_tx_observation(url, txid, token_contract, timeout):
     return signature
 
 
+def _resolve_operator_observations(operator, items):
+    """Collapse multiple endpoints sharing one operator label into a single
+    observation without letting one operator count twice.
+
+    - Single endpoint: return as-is.
+    - Multiple endpoints returning valid tuples: if all agree on the
+      non-confirmation signature key, return the one with the highest
+      confirmations. If they disagree, log a warning and require a strict
+      majority among valid tuples; on a tie, fail closed with an error string
+      instead of silently letting first-wins mask an operator split.
+    - Valid tuple beats transport errors when there is no signature conflict.
+    """
+    if len(items) == 1:
+        return items[0]
+    sigs = [item for item in items if isinstance(item, tuple)]
+    if not sigs:
+        return items[0]
+    by_key = {}
+    for sig in sigs:
+        key = sig[:-1] if sig[0] not in ("absent", "pending") else sig
+        by_key.setdefault(key, []).append(sig)
+    if len(by_key) == 1:
+        only = next(iter(by_key.values()))
+        if only[0][0] in ("absent", "pending"):
+            return only[0]
+        return max(only, key=lambda s: s[-1])
+    logger.warning(
+        "Endpoints under operator %s disagreed (%d distinct views)",
+        operator,
+        len(by_key),
+    )
+    ranked = sorted(by_key.values(), key=len, reverse=True)
+    if len(ranked[0]) > len(ranked[1]):
+        winner = ranked[0]
+        if winner[0][0] in ("absent", "pending"):
+            return winner[0]
+        return max(winner, key=lambda s: s[-1])
+    return "inconsistent operator responses"
+
+
 def verify_transfer(
     endpoints,
     txid,
@@ -368,6 +577,7 @@ def verify_transfer(
     timeout=20,
     min_operators=2,
     min_confirmations=1,
+    internal_recipient=None,
 ):
     """Cross-check a payment transaction across independent RPC sources.
 
@@ -382,23 +592,33 @@ def verify_transfer(
     the confirmation requirement.
     """
     endpoints = normalize_endpoints(endpoints)
-    observations = {}  # operator -> signature or error string
+    per_operator = {}  # operator -> list of signature tuples / error strings
 
     def fetch(item):
         url, operator = item
         try:
-            return operator, _fetch_tx_observation(url, txid, token_contract, timeout), None
+            sig = _fetch_tx_observation(
+                url,
+                txid,
+                token_contract,
+                timeout,
+                internal_recipient=internal_recipient,
+            )
+            return operator, sig, None
         except Exception as exc:
-            return operator, None, f"{type(exc).__name__}: {exc}"
+            return operator, None, scrub_text(f"{type(exc).__name__}: {exc}")
 
     workers = min(len(endpoints), 8) or 1
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for operator, signature, error in pool.map(fetch, endpoints):
-            # first observation per operator wins — same-operator duplicates
-            # must not count as independent confirmation
-            if operator in observations:
-                continue
-            observations[operator] = error if error else signature
+            per_operator.setdefault(operator, []).append(
+                error if error else signature
+            )
+
+    observations = {
+        op: _resolve_operator_observations(op, items)
+        for op, items in per_operator.items()
+    }
 
     good = {
         op: sig
@@ -408,7 +628,7 @@ def verify_transfer(
         and sig[-1] >= min_confirmations
     }
     detail = {
-        op: (sig if isinstance(sig, str) else "observed")
+        op: (scrub_text(sig) if isinstance(sig, str) else "observed")
         for op, sig in observations.items()
     }
     if not good:

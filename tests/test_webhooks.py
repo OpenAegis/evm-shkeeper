@@ -874,3 +874,45 @@ class TestVerificationGate:
                 time.sleep(0.05)
         assert seen.get("recipient") == OWNER
         assert seen.get("token_contract") == CANONICAL_USDT
+
+    def test_alchemy_internal_category_passes_internal_recipient(self, webhook_config):
+        """H1/M3: webhook-reported internal transfers must pass
+        internal_recipient into the verification gate so callTracer verifies
+        actual value arrival."""
+        from app.webhooks import handle_alchemy_event
+
+        _account()
+        payload = _alchemy_payload(TX_INTERNAL, "internal", OWNER)
+        with patch(
+            "app.webhooks.verify_incoming_payment", return_value=True
+        ) as verify, patch("app.webhooks.notify_tx", return_value=True):
+            handle_alchemy_event(payload)
+        verify.assert_called_once_with(
+            COIN,
+            TX_INTERNAL,
+            OWNER,
+            token_contract=None,
+            internal_recipient=OWNER,
+        )
+
+    def test_webhook_enforces_effective_confirmation_depth(self, webhook_config):
+        """M3: webhook path cannot bypass BLOCK_SCAN_LAG — verification
+        always uses max(BLOCK_SCAN_LAG, VERIFICATION_MIN_CONFIRMATIONS)."""
+        from app.events import verify_incoming_payment
+        from app.rpc import VerificationResult
+
+        with patch.dict(
+            "app.events.config",
+            {
+                "FULLNODE_ENDPOINTS": [("http://a", "op-a"), ("http://b", "op-b")],
+                "VERIFICATION_TIMEOUT": 5,
+                "VERIFICATION_MIN_OPERATORS": 2,
+                "VERIFICATION_MIN_CONFIRMATIONS": 2,
+                "BLOCK_SCAN_LAG": 12,
+            },
+        ), patch(
+            "app.events.verify_transfer",
+            return_value=VerificationResult("review", 0, 2, "too shallow"),
+        ) as vt:
+            assert verify_incoming_payment(COIN, TX_NATIVE, OWNER) is False
+        assert vt.call_args.kwargs["min_confirmations"] == 12
