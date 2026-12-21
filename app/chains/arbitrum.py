@@ -4,6 +4,25 @@ WALLET_ALIASES = ("ARB",)
 CHAIN_NAME = "arbitrum"
 
 DB_NAME = "arbitrum-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # Arbitrum Foundation official public RPC — https://docs.arbitrum.io/build-decentralized-apps/reference/node-providers
+        {"url": "https://arb1.arbitrum.io/rpc", "operator": "arbitrum-official"},
+        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
+        {"url": "https://1rpc.io/arb", "operator": "1rpc"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/42161
+        {"url": "https://arbitrum-one-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+    "sepolia": [
+        # Arbitrum Foundation official testnet RPC — https://docs.arbitrum.io/build-decentralized-apps/reference/node-providers
+        {"url": "https://sepolia-rollup.arbitrum.io/rpc", "operator": "arbitrum-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/421614
+        {"url": "https://arbitrum-sepolia-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://sepolia-rollup.arbitrum.io/rpc''
 FULLNODE_URL = "http://arbitrum:8545"

@@ -4,6 +4,29 @@ WALLET_ALIASES = ("AVALANCHE",)
 CHAIN_NAME = "avalanche"
 
 DB_NAME = "avalanche-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+# Note: https://fullnode.avalanche.shkeeper.io — SHKeeper official fullnode,
+# candidate per ops requirement but connection refused as of 2026-12-21.
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # SHKeeper official fullnode (ops-provided candidate; dead as of 2026-12-21, failover skips it)
+        {"url": "https://fullnode.avalanche.shkeeper.io", "operator": "shkeeper"},
+        # Ava Labs official public RPC — https://build.avax.network/docs/public-api-server
+        {"url": "https://api.avax.network/ext/bc/C/rpc", "operator": "avalanche-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/43114
+        {"url": "https://avalanche-c-chain-rpc.publicnode.com", "operator": "publicnode"},
+        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
+        {"url": "https://1rpc.io/avax/c", "operator": "1rpc"},
+    ],
+    "testnet": [
+        # Ava Labs official Fuji testnet RPC — https://build.avax.network/docs/public-api-server
+        {"url": "https://api.avax-test.network/ext/bc/C/rpc", "operator": "avalanche-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/43113
+        {"url": "https://avalanche-fuji-c-chain-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://api.avax-test.network/ext/bc/C/rpc'
 FULLNODE_URL = "http://avalanche:9650/ext/bc/C/rpc"

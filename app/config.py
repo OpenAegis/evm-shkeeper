@@ -2,6 +2,7 @@ import os
 from decimal import Decimal
 
 from .chains import CHAINS, SUPPORTED_COINS, WALLET_ALIASES
+from .rpc import parse_endpoints_env
 
 
 def _env_first(*keys, default=None):
@@ -51,14 +52,63 @@ _chain = CHAINS[COIN]
 _coin_defaults = _chain.DEFAULTS
 _COIN_NETWORK = detect_network(_chain)
 
+
+def resolve_fullnode_endpoints(chain, network):
+    """Resolve the ordered list of RPC endpoints for the active chain/network.
+
+    Priority:
+    1. FULLNODE_URLS — comma-separated URLs, each optionally ``url|operator``.
+       Overrides everything below.
+    2. FULLNODE_URL (legacy single-source config) — used as the primary
+       endpoint, followed by the chain's authoritative public endpoints as
+       failover/verification sources, so scanning and verification survive an
+       outage of the primary source. URLs already attributed in the chain's
+       PUBLIC_ENDPOINTS keep their operator label.
+    """
+    env_multi = os.environ.get("FULLNODE_URLS")
+    if env_multi:
+        endpoints = parse_endpoints_env(env_multi)
+        if endpoints:
+            return endpoints
+        raise ValueError("FULLNODE_URLS is set but contains no valid endpoint")
+
+    primary = _env_first("FULLNODE_URL", default=chain.FULLNODE_URL)
+    known = {}
+    for endpoints in getattr(chain, "PUBLIC_ENDPOINTS", {}).values():
+        for entry in endpoints:
+            known[entry["url"]] = entry["operator"]
+
+    merged = [(primary, known.get(primary, primary))]
+    for entry in getattr(chain, "PUBLIC_ENDPOINTS", {}).get(network, []):
+        if entry["url"] != primary:
+            merged.append((entry["url"], entry["operator"]))
+    return merged
+
+
+_FULLNODE_ENDPOINTS = resolve_fullnode_endpoints(_chain, _COIN_NETWORK)
+
 config = {
     "CHAIN_NAME": _chain.CHAIN_NAME,
     "COIN": COIN,
     "COIN_SYMBOL": COIN,
     "COIN_NETWORK": _COIN_NETWORK,
     "CURRENT_NETWORK": _COIN_NETWORK,
-    "FULLNODE_URL": _env_first("FULLNODE_URL", default=_chain.FULLNODE_URL),
+    "FULLNODE_URL": _FULLNODE_ENDPOINTS[0][0],
+    "FULLNODE_ENDPOINTS": _FULLNODE_ENDPOINTS,
     "FULLNODE_TIMEOUT": os.environ.get("FULLNODE_TIMEOUT", "60"),
+    "RPC_FAILOVER_COOLDOWN_SECONDS": int(
+        os.environ.get("RPC_FAILOVER_COOLDOWN_SECONDS", "60")
+    ),
+    "VERIFICATION_MIN_OPERATORS": int(
+        os.environ.get("VERIFICATION_MIN_OPERATORS", "2")
+    ),
+    "VERIFICATION_TIMEOUT": int(os.environ.get("VERIFICATION_TIMEOUT", "20")),
+    "VERIFICATION_MIN_CONFIRMATIONS": int(
+        os.environ.get("VERIFICATION_MIN_CONFIRMATIONS", "1")
+    ),
+    "VERIFICATION_RECHECK_EVERY_BLOCKS": int(
+        os.environ.get("VERIFICATION_RECHECK_EVERY_BLOCKS", "50")
+    ),
     "CHECK_NEW_BLOCK_EVERY_SECONDS": os.environ.get("CHECK_NEW_BLOCK_EVERY_SECONDS", 2),
     "TOKENS": _chain.TOKENS,
     "DEBUG": os.environ.get("DEBUG", False),
@@ -149,6 +199,15 @@ config = {
         "QUICKNODE_STREAMS_SECURITY_TOKEN", ""
     ),
 }
+
+if len({operator for _url, operator in _FULLNODE_ENDPOINTS}) < 2:
+    import warnings
+
+    warnings.warn(
+        "Configured RPC endpoints belong to fewer than 2 independent operators; "
+        "incoming payments cannot be multi-source verified and will go to "
+        "manual review."
+    )
 
 
 def get_min_token_transfer_threshold(symbol):

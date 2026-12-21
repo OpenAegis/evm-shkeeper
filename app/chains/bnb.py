@@ -4,6 +4,35 @@ WALLET_ALIASES = ()
 CHAIN_NAME = "bnb"
 
 DB_NAME = "bnb-shkeeper"
+
+# Authoritative public RPC endpoints, each with source attribution.
+# Verified 2026-12-21 with scanner-realistic calls; evidence in docs/rpc-endpoints.md.
+# Notes:
+#   - https://fullnode.bnb.shkeeper.io — SHKeeper official fullnode,
+#     candidate per ops requirement but connection refused as of 2026-12-21.
+#   - https://bsc-dataseed.bnbchain.org — BNB Chain official endpoint, answers
+#     blocks but eth_getLogs always fails with -32005 "limit exceeded" even for a
+#     single-block range, so it cannot serve the token scanner; it stays in the
+#     list as a block-scan fallback only because failover skips endpoints that
+#     fail a request (rate-limit errors trigger failover).
+PUBLIC_ENDPOINTS = {
+    "main": [
+        # SHKeeper official fullnode (ops-provided candidate; dead as of 2026-12-21, failover skips it)
+        {"url": "https://fullnode.bnb.shkeeper.io", "operator": "shkeeper"},
+        # BNB Chain official public RPC — https://docs.bnbchain.org/bnb-smart-chain/developers/rpc/
+        {"url": "https://bsc-dataseed.bnbchain.org", "operator": "bnbchain-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/56
+        {"url": "https://bsc-rpc.publicnode.com", "operator": "publicnode"},
+        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
+        {"url": "https://1rpc.io/bnb", "operator": "1rpc"},
+    ],
+    "testnet": [
+        # BNB Chain official testnet RPC — https://docs.bnbchain.org/bnb-smart-chain/developers/rpc/
+        {"url": "https://data-seed-prebsc-1-s1.bnbchain.org:8545", "operator": "bnbchain-official"},
+        # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/97
+        {"url": "https://bsc-testnet-rpc.publicnode.com", "operator": "publicnode"},
+    ],
+}
 # testnet
 # FULLNODE_URL = 'https://bsc-testnet-rpc.publicnode.com'
 FULLNODE_URL = "http://bnb:8545"
