@@ -62,22 +62,27 @@ class RPCScanEndpointChanged(RuntimeError):
 
 
 def _request_size_error(method, error):
-    message = str(error.get("message", "")).lower()
+    if method not in ("__batch__", "eth_getLogs"):
+        return False
+
+    message = str(error.get("message", "")).strip().lower()
+    if (
+        (error.get("code") == -32005 and message == "limit exceeded")
+        or any(phrase in message for phrase in (
+            "query returned more than", "too many results", "too many logs",
+            "response size exceeded", "response too large", "log response size",
+        ))
+    ):
+        return True
+
     if method == "__batch__":
         return "batch" in message and any(
             word in message for word in ("limit", "too large", "too many", "maximum")
         )
-    if method != "eth_getLogs":
-        return False
     return (
-        (error.get("code") == -32005 and message == "limit exceeded")
-        or any(phrase in message for phrase in (
-            "query returned more", "too many results", "too many logs",
-            "response size exceeded", "response too large", "log response size",
-        ))
-        or ("block range" in message and any(
+        "block range" in message and any(
             word in message for word in ("limit", "exceed", "too wide", "too large", "maximum")
-        ))
+        )
     )
 
 

@@ -12,6 +12,7 @@ import pytest
 import requests
 from web3 import Web3
 
+from app import events
 from app.rpc import (
     FailoverHTTPProvider,
     RPCRequestTooLarge,
@@ -35,6 +36,7 @@ class RPCStub:
     def __init__(self):
         self.mode = "ok"
         self.block_batch = False
+        self.max_batch_size = None
         self.max_log_range = None
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
@@ -102,7 +104,12 @@ class RPCStub:
                         handler.end_headers()
                         handler.wfile.write(b"batch rejected")
                         return
-                    response = json.dumps([answer(r) for r in payload]).encode()
+                    results = [answer(r) for r in payload]
+                    if outer.max_batch_size is not None:
+                        for item in results[outer.max_batch_size:]:
+                            del item["result"]
+                            item["error"] = {"code": -32003, "message": "response too large"}
+                    response = json.dumps(results).encode()
                 else:
                     response = json.dumps(answer(payload)).encode()
                 handler.send_response(200)
@@ -230,6 +237,19 @@ class TestFailover:
             assert w3.eth.get_logs({"fromBlock": 100, "toBlock": 100, "address": addresses}) == []
         assert not backup.requests
         assert limited.requests[-1]["params"][0]["address"] == addresses
+
+    def test_scan_splits_geth_batch_response_size_error(self, stubs, monkeypatch):
+        limited, backup = stubs(), stubs()
+        limited.max_batch_size = 1
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        monkeypatch.setattr(events, "w3", w3)
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == limited.head
+            assert [block["number"] for block in events._get_scan_blocks(100, 101)] == [100, 101]
+        assert not backup.requests
+        assert [[item["params"] for item in batch] for batch in limited.requests[1:]] == [
+            [["0x64", True], ["0x65", True]], [["0x64", True]], [["0x65", True]],
+        ]
 
     def test_scan_discards_response_if_serving_endpoint_changes(self, stubs):
         primary, backup = stubs(), stubs()
