@@ -1,4 +1,4 @@
-from web3 import HTTPProvider, Web3
+from web3 import Web3
 from web3.exceptions import BadFunctionCallOutput
 from web3.middleware import ExtraDataToPOAMiddleware
 from decimal import Decimal
@@ -16,12 +16,30 @@ from .config import (
     get_min_token_transfer_threshold,
 )
 from .models import Accounts, Wallets, db
+from .rpc import FailoverHTTPProvider
 
 
 def make_provider(url=None, timeout=None):
-    url = url or config["FULLNODE_URL"]
+    """Build a Web3 instance backed by the failover multi-endpoint provider.
+
+    ``url`` keeps backwards compatibility with callers/tests that pass a
+    single explicit endpoint; production configuration comes from
+    config["FULLNODE_ENDPOINTS"] (see config.resolve_fullnode_endpoints).
+    """
     timeout = timeout or int(config["FULLNODE_TIMEOUT"])
-    provider = Web3(HTTPProvider(url, request_kwargs={"timeout": timeout}))
+    if url is not None:
+        endpoints = [(url, url)]
+    else:
+        endpoints = config.get("FULLNODE_ENDPOINTS") or [
+            (config["FULLNODE_URL"], config["FULLNODE_URL"])
+        ]
+    provider = Web3(
+        FailoverHTTPProvider(
+            endpoints,
+            cooldown_seconds=config.get("RPC_FAILOVER_COOLDOWN_SECONDS", 60),
+            request_kwargs={"timeout": timeout},
+        )
+    )
     if config.get("USE_POA_MIDDLEWARE"):
         provider.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
     return provider

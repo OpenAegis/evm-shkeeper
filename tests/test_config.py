@@ -103,3 +103,87 @@ class TestRuntimeConfig:
             ) == Decimal("2.5")
         finally:
             tokens["sepolia"]["ETH-USDT"].pop("min_transfer_threshold", None)
+
+
+class TestResolveFullnodeEndpoints:
+    def test_legacy_single_fullnode_url_is_primary(self, monkeypatch, ethereum_chain):
+        for key in ("FULLNODE_URLS", "FULLNODE_URL"):
+            monkeypatch.delenv(key, raising=False)
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert endpoints[0][0] == ethereum_chain.FULLNODE_URL
+        assert len(endpoints) > 1
+
+    def test_custom_fullnode_url_stays_primary_with_public_fallbacks(
+        self, monkeypatch, ethereum_chain
+    ):
+        monkeypatch.delenv("FULLNODE_URLS", raising=False)
+        monkeypatch.setenv("FULLNODE_URL", "http://mynode:8545")
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert endpoints[0] == ("http://mynode:8545", "http://mynode:8545")
+        assert len(endpoints) > 1
+        operators = {operator for _url, operator in endpoints}
+        assert len(operators) >= 2
+
+    def test_fullnode_urls_env_overrides_everything(self, monkeypatch, ethereum_chain):
+        monkeypatch.setenv(
+            "FULLNODE_URLS", "http://a:8545|op-a,http://b:8545|op-b"
+        )
+        monkeypatch.setenv("FULLNODE_URL", "http://ignored:8545")
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert endpoints == [("http://a:8545", "op-a"), ("http://b:8545", "op-b")]
+
+    def test_fullnode_urls_env_invalid_raises(self, monkeypatch, ethereum_chain):
+        monkeypatch.setenv("FULLNODE_URLS", " , ,")
+        with pytest.raises(ValueError, match="FULLNODE_URLS"):
+            config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+
+    def test_loaded_config_exposes_endpoints(self):
+        endpoints = config_module.config["FULLNODE_ENDPOINTS"]
+        assert endpoints
+        assert endpoints[0][0] == config_module.config["FULLNODE_URL"]
+        assert all(isinstance(item, tuple) and len(item) == 2 for item in endpoints)
+
+    def test_known_public_endpoint_keeps_operator_attribution(
+        self, monkeypatch, ethereum_chain
+    ):
+        monkeypatch.delenv("FULLNODE_URLS", raising=False)
+        public = ethereum_chain.PUBLIC_ENDPOINTS["sepolia"][0]
+        monkeypatch.setenv("FULLNODE_URL", public["url"])
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert endpoints[0] == (public["url"], public["operator"])
+        urls = [url for url, _op in endpoints]
+        assert len(urls) == len(set(urls))
+
+    def test_every_chain_has_independent_backup_operators(self):
+        from app.chains import CHAINS
+
+        # BNB testnet has no second authoritative endpoint able to serve the
+        # scanner's call pattern (measured, see docs/rpc-endpoints.md) — its
+        # single publicnode entry is a documented exception; mainnets must
+        # always reach a two-operator quorum.
+        documented_exceptions = {("BNB", "testnet")}
+        for coin, module in CHAINS.items():
+            for network, endpoints in module.PUBLIC_ENDPOINTS.items():
+                operators = {entry["operator"] for entry in endpoints}
+                if (coin, network) in documented_exceptions:
+                    assert len(operators) >= 1
+                    continue
+                assert len(operators) >= 2, (
+                    f"{coin}/{network} must not depend on a single operator"
+                )
+
+    def test_no_measured_dead_endpoints_in_defaults(self):
+        """SHKeeper fullnodes (connection refused 2026-12-21) and BSC
+        dataseed family (getLogs always -32005) must not be in the default
+        rotation — they live in docs as re-addable candidates."""
+        from app.chains import CHAINS
+
+        banned_fragments = ("fullnode.", "bsc-dataseed", "nodereal.io")
+        for coin, module in CHAINS.items():
+            for network, endpoints in module.PUBLIC_ENDPOINTS.items():
+                for entry in endpoints:
+                    for fragment in banned_fragments:
+                        assert fragment not in entry["url"], (
+                            f"{coin}/{network} default contains measured-dead "
+                            f"or scanner-incompatible endpoint {entry['url']}"
+                        )

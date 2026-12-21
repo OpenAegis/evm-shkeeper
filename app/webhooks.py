@@ -29,7 +29,7 @@ import requests as rq
 from flask import Blueprint, current_app, request
 
 from .config import config
-from .events import normalize_tx_hash, notify_tx
+from .events import normalize_tx_hash, notify_tx, verify_incoming_payment
 from .logging import logger
 from .models import Settings, db
 from .token import get_all_accounts
@@ -58,7 +58,17 @@ def token_contract_index():
     return index
 
 
-def _notify(symbol, txid, source):
+def _notify(symbol, txid, source, recipient=None, token_contract=None):
+    """Gate a webhook-reported deposit through multi-source verification.
+
+    The funds-safety rule applies to every deposit path, not only the
+    scanner: a pushed deposit is auto-processed only when independent RPC
+    operators confirm it on-chain; otherwise it goes to manual review.
+    """
+    if recipient is not None and not verify_incoming_payment(
+        symbol, txid, recipient, token_contract=token_contract
+    ):
+        return False
     return notify_tx(
         symbol,
         txid,
@@ -157,9 +167,15 @@ def handle_alchemy_event(payload):
     notified = []
     fired = set()
 
-    def fire(symbol, txid):
+    def fire(symbol, txid, recipient, token_contract=None):
         pair = (symbol, txid)
-        if pair not in fired and _notify(symbol, txid, "alchemy-webhook"):
+        if pair not in fired and _notify(
+            symbol,
+            txid,
+            "alchemy-webhook",
+            recipient=recipient,
+            token_contract=token_contract,
+        ):
             fired.add(pair)
             notified.append(pair)
 
@@ -177,12 +193,12 @@ def handle_alchemy_event(payload):
             continue
         category = item.get("category") or ""
         if category in ("external", "internal"):
-            fire(coin, txid)
+            fire(coin, txid, to_addr)
         elif category in ("token", "erc20", "erc721", "erc1155"):
             contract = (item.get("rawContract") or {}).get("address") or ""
             symbol = contracts.get(contract.lower())
             if symbol:
-                fire(symbol, txid)
+                fire(symbol, txid, to_addr, token_contract=contract)
             else:
                 logger.info(
                     "alchemy activity for unconfigured contract %s in tx %s skipped",
@@ -296,9 +312,15 @@ def handle_quicknode_event(payload):
     notified = []
     fired = set()
 
-    def fire(symbol, txid):
+    def fire(symbol, txid, recipient, token_contract=None):
         pair = (symbol, txid)
-        if pair not in fired and _notify(symbol, txid, "quicknode-webhook"):
+        if pair not in fired and _notify(
+            symbol,
+            txid,
+            "quicknode-webhook",
+            recipient=recipient,
+            token_contract=token_contract,
+        ):
             fired.add(pair)
             notified.append(pair)
 
@@ -312,11 +334,12 @@ def handle_quicknode_event(payload):
         if not to_addr or to_addr not in accounts:
             continue
         if event.get("kind") == "native":
-            fire(coin, txid)
+            fire(coin, txid, to_addr)
         elif event.get("kind") == "token":
-            symbol = contracts.get((event.get("contract") or "").lower())
+            contract = (event.get("contract") or "").lower()
+            symbol = contracts.get(contract)
             if symbol:
-                fire(symbol, txid)
+                fire(symbol, txid, to_addr, token_contract=contract)
     return notified
 
 

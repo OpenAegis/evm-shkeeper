@@ -66,7 +66,7 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ):
+        ), patch("app.events.verify_incoming_payment", return_value=True):
             process_internal_transactions(
                 block, accounts, token_addresses=[], block_txs=[]
             )
@@ -176,7 +176,7 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ):
+        ), patch("app.events.verify_incoming_payment", return_value=True):
             process_internal_transactions(block, accounts, [], [])
         notify.assert_called_once_with("ETH", "cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca")
 
@@ -206,7 +206,7 @@ class TestInternalTransactions:
         with patch.dict(
             "app.events.config",
             {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
-        ):
+        ), patch("app.events.verify_incoming_payment", return_value=True):
             process_internal_transactions(block, accounts, [], [])
         notify.assert_called_once_with("ETH", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
@@ -243,6 +243,7 @@ class TestLogLoop:
                 "BLOCK_SCANNER_BATCH_SIZE": 12,
                 "BLOCK_SCAN_LAG": 2,
                 "CHECK_NEW_BLOCK_EVERY_SECONDS": 2,
+                "VERIFICATION_RECHECK_EVERY_BLOCKS": 50,
             },
         ), patch("app.events.time.sleep", side_effect=InterruptedError):
             try:
@@ -277,6 +278,7 @@ class TestLogLoop:
                 "BLOCK_SCANNER_BATCH_SIZE": 12,
                 "BLOCK_SCAN_LAG": 2,
                 "CHECK_NEW_BLOCK_EVERY_SECONDS": 2,
+                "VERIFICATION_RECHECK_EVERY_BLOCKS": 50,
             },
         ), patch("app.events.time.sleep", side_effect=InterruptedError):
             try:
@@ -285,3 +287,86 @@ class TestLogLoop:
                 pass
 
         mock_w3.batch_requests.assert_not_called()
+
+
+class TestVerificationGateScanner:
+    """Funds-safety: scanner incoming payments only notify after verification."""
+
+    def _incoming_block(self):
+        our_addr = "0x" + "aa" * 20
+        sender = "0x" + "bb" * 20
+        block = MagicMock()
+        block.transactions = [
+            {
+                "from": sender,
+                "to": our_addr,
+                "hash": MagicMock(
+                    hex=lambda: "0x" + "de" * 32
+                ),
+            },
+        ]
+        return block, our_addr
+
+    def test_verified_incoming_payment_notifies(self):
+        block, our_addr = self._incoming_block()
+        with (
+            patch("app.events.notify_tx") as notify,
+            patch("app.events.handle_event"),
+            patch("app.events.verify_incoming_payment", return_value=True),
+            patch("app.events._should_drain", return_value=False),
+        ):
+            process_block(block, {our_addr}, 100)
+        notify.assert_called_once()
+
+    def test_unverified_incoming_payment_not_notified(self):
+        block, our_addr = self._incoming_block()
+        with (
+            patch("app.events.notify_tx") as notify,
+            patch("app.events.handle_event"),
+            patch("app.events.verify_incoming_payment", return_value=False),
+            patch("app.events._should_drain", return_value=True),
+        ):
+            process_block(block, {our_addr}, 100)
+        notify.assert_not_called()
+
+    def test_outgoing_transfer_bypasses_gate(self):
+        our_addr = "0x" + "aa" * 20
+        recipient = "0x" + "bb" * 20
+        block = MagicMock()
+        block.transactions = [
+            {
+                "from": our_addr,
+                "to": recipient,
+                "hash": MagicMock(hex=lambda: "0x" + "de" * 32),
+            },
+        ]
+        with (
+            patch("app.events.notify_tx") as notify,
+            patch("app.events.handle_event"),
+            patch("app.events.verify_incoming_payment") as verify,
+        ):
+            process_block(block, {our_addr}, 100)
+        verify.assert_not_called()
+        notify.assert_called_once_with("ETH", "de" * 32, "scanner")
+
+    def test_unverified_internal_tx_not_notified(self):
+        our_addr = "0x" + "ab" * 20
+        block = {
+            "number": 100,
+            "transactions": [
+                {
+                    "from": "0x" + "11" * 20,
+                    "to": "0x" + "22" * 20,
+                    "input": "0x" + "00" * 10 + our_addr[2:],
+                    "hash": MagicMock(hex=lambda: "0x" + "de" * 32),
+                },
+            ],
+        }
+        with patch.dict(
+            "app.events.config",
+            {"ENABLE_INTERNAL_TX_SCAN": True, "COIN_SYMBOL": "ETH"},
+        ), patch("app.events.verify_incoming_payment", return_value=False), patch(
+            "app.events.notify_tx"
+        ) as notify:
+            process_internal_transactions(block, {our_addr}, [], [])
+        notify.assert_not_called()

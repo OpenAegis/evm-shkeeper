@@ -88,7 +88,13 @@ def webhook_config():
         "QUICKNODE_STREAMS_SECURITY_TOKEN": QN_TOKEN,
         "WEBHOOK_PUBLIC_URL": "https://backend.example.com",
     }
-    with patch.dict("app.webhooks.config", values, clear=False):
+    # Deposits in these tests are fixtures, not real chain transactions:
+    # default the multi-source verification gate to pass so the dedup/notify
+    # behaviour under test is exercised; gate behaviour itself is covered in
+    # TestVerificationGate below.
+    with patch.dict("app.webhooks.config", values, clear=False), patch(
+        "app.webhooks.verify_incoming_payment", return_value=True
+    ):
         yield values
 
 
@@ -803,3 +809,68 @@ class TestQuickNodeSync:
             from app.webhooks import sync_quicknode_stream
 
             assert sync_quicknode_stream() == {"enabled": False}
+
+
+class TestVerificationGate:
+    """Webhook deposits must pass multi-source verification before notify."""
+
+    def _post_alchemy(self, client, payload):
+        body = json.dumps(payload).encode()
+        signature = hmac.new(
+            ALCHEMY_KEY.encode(), body, hashlib.sha256
+        ).hexdigest()
+        return client.post(
+            "/webhooks/alchemy",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Alchemy-Signature": signature,
+            },
+        )
+
+    def test_unverified_deposit_not_notified(self, client, webhook_config):
+        from app.models import TxNotifications
+
+        _account()
+        payload = _alchemy_payload(TX_NATIVE, "external", OWNER)
+        with patch(
+            "app.webhooks.verify_incoming_payment", return_value=False
+        ):
+            response = self._post_alchemy(client, payload)
+            # give the background dispatch thread a moment
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                rows = TxNotifications.query.filter_by(txid=TX_NATIVE).all()
+                if rows:
+                    break
+                time.sleep(0.05)
+        assert response.status_code == 202
+        assert TxNotifications.query.filter_by(txid=TX_NATIVE).count() == 0
+
+    def test_verification_receives_recipient_and_contract(self, client, webhook_config):
+        _account()
+        payload = _alchemy_payload(TX_TOKEN, "erc20", OWNER, contract=CANONICAL_USDT)
+        seen = {}
+
+        def spy(symbol, txid, recipient, token_contract=None):
+            seen.update(
+                symbol=symbol, recipient=recipient, token_contract=token_contract
+            )
+            return True
+
+        body = json.dumps(payload).encode()
+        signature = hmac.new(ALCHEMY_KEY.encode(), body, hashlib.sha256).hexdigest()
+        with patch("app.webhooks.verify_incoming_payment", side_effect=spy):
+            client.post(
+                "/webhooks/alchemy",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Alchemy-Signature": signature,
+                },
+            )
+            deadline = time.time() + 3
+            while time.time() < deadline and not seen:
+                time.sleep(0.05)
+        assert seen.get("recipient") == OWNER
+        assert seen.get("token_contract") == CANONICAL_USDT
