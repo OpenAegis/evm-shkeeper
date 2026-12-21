@@ -11,10 +11,15 @@ PUBLIC_ENDPOINTS = {
     "main": [
         # Optimism Foundation official public RPC — https://docs.optimism.io/chain/networks
         {"url": "https://mainnet.optimism.io", "operator": "optimism-official"},
-        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
-        {"url": "https://1rpc.io/op", "operator": "1rpc"},
         # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/10
+        # NOTE: rejects eth_getTransactionReceipt ("archive requests") on this
+        # chain — fine for scanning, cannot count toward verification quorums.
         {"url": "https://optimism-rpc.publicnode.com", "operator": "publicnode"},
+        # BlockMachine direct endpoints — operator listed in the official BNB
+        # Chain docs; measured batch/getLogs/receipt-capable 2026-12-21.
+        # Needed because PublicNode rejects eth_getTransactionReceipt as
+        # "archive requests" on Optimism (see docs/rpc-endpoints.md).
+        {"url": "https://rpc-optimism.blockmachine.io", "operator": "blockmachine"},
     ],
     "sepolia": [
         # Optimism Foundation official testnet RPC — https://docs.optimism.io/chain/networks

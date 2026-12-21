@@ -157,9 +157,33 @@ class TestResolveFullnodeEndpoints:
     def test_every_chain_has_independent_backup_operators(self):
         from app.chains import CHAINS
 
+        # BNB testnet has no second authoritative endpoint able to serve the
+        # scanner's call pattern (measured, see docs/rpc-endpoints.md) — its
+        # single publicnode entry is a documented exception; mainnets must
+        # always reach a two-operator quorum.
+        documented_exceptions = {("BNB", "testnet")}
         for coin, module in CHAINS.items():
             for network, endpoints in module.PUBLIC_ENDPOINTS.items():
                 operators = {entry["operator"] for entry in endpoints}
+                if (coin, network) in documented_exceptions:
+                    assert len(operators) >= 1
+                    continue
                 assert len(operators) >= 2, (
                     f"{coin}/{network} must not depend on a single operator"
                 )
+
+    def test_no_measured_dead_endpoints_in_defaults(self):
+        """SHKeeper fullnodes (connection refused 2026-12-21) and BSC
+        dataseed family (getLogs always -32005) must not be in the default
+        rotation — they live in docs as re-addable candidates."""
+        from app.chains import CHAINS
+
+        banned_fragments = ("fullnode.", "bsc-dataseed", "nodereal.io")
+        for coin, module in CHAINS.items():
+            for network, endpoints in module.PUBLIC_ENDPOINTS.items():
+                for entry in endpoints:
+                    for fragment in banned_fragments:
+                        assert fragment not in entry["url"], (
+                            f"{coin}/{network} default contains measured-dead "
+                            f"or scanner-incompatible endpoint {entry['url']}"
+                        )

@@ -201,12 +201,13 @@ config = {
 }
 
 if len({operator for _url, operator in _FULLNODE_ENDPOINTS}) < 2:
-    import warnings
+    import logging
 
-    warnings.warn(
+    logging.getLogger("app.config").error(
         "Configured RPC endpoints belong to fewer than 2 independent operators; "
-        "incoming payments cannot be multi-source verified and will go to "
-        "manual review."
+        "incoming payments CANNOT be multi-source verified — every deposit "
+        "will go to manual review. Configure FULLNODE_URLS with endpoints "
+        "from at least 2 independent operators."
     )
 
 

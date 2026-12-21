@@ -280,6 +280,7 @@ def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> boo
                     txid=txid,
                     symbol=symbol,
                     recipient=recipient,
+                    contract_address=token_contract,
                     reason=result.detail[:490],
                     status="pending",
                 )
@@ -304,8 +305,11 @@ def recheck_manual_reviews() -> None:
         return
 
     for review in pending:
-        token_contract = None
-        if review.symbol != config["COIN_SYMBOL"]:
+        # Prefer the contract recorded when the payment was first seen:
+        # alias deployments (legacy token migrations) would otherwise never
+        # re-verify because the canonical contract has no matching logs.
+        token_contract = review.contract_address
+        if token_contract is None and review.symbol != config["COIN_SYMBOL"]:
             token_contract = get_token_entry_contract(review.symbol)
         kwargs = _verification_kwargs()
         endpoints = kwargs.pop("endpoints")
@@ -331,7 +335,7 @@ def recheck_manual_reviews() -> None:
             db.session.rollback()
             continue
         notify_tx(review.symbol, normalize_tx_hash(review.txid), "verification-recheck")
-        drain_account.delay(review.symbol, review.recipient)
+        drain_account.delay(review.symbol, review.recipient, token_contract)
 
 
 def get_token_entry_contract(symbol):

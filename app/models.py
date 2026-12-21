@@ -48,6 +48,7 @@ class ManualReview(db.Model):
     txid = db.Column(db.String(80))
     symbol = db.Column(db.String(20))
     recipient = db.Column(db.String(70))
+    contract_address = db.Column(db.String(70))
     reason = db.Column(db.String(500))
     status = db.Column(db.String(20), default="pending")
     create_time = db.Column(

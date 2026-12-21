@@ -11,10 +11,15 @@ PUBLIC_ENDPOINTS = {
     "main": [
         # Arbitrum Foundation official public RPC — https://docs.arbitrum.io/build-decentralized-apps/reference/node-providers
         {"url": "https://arb1.arbitrum.io/rpc", "operator": "arbitrum-official"},
-        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
-        {"url": "https://1rpc.io/arb", "operator": "1rpc"},
         # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/42161
+        # NOTE: rejects eth_getTransactionReceipt ("archive requests") on this
+        # chain — fine for scanning, cannot count toward verification quorums.
         {"url": "https://arbitrum-one-rpc.publicnode.com", "operator": "publicnode"},
+        # BlockMachine direct endpoints — operator listed in the official BNB
+        # Chain docs; measured batch/getLogs/receipt-capable 2026-12-21.
+        # Needed because PublicNode rejects eth_getTransactionReceipt as
+        # "archive requests" on Arbitrum (see docs/rpc-endpoints.md).
+        {"url": "https://rpc-arbitrum.blockmachine.io", "operator": "blockmachine"},
     ],
     "sepolia": [
         # Arbitrum Foundation official testnet RPC — https://docs.arbitrum.io/build-decentralized-apps/reference/node-providers

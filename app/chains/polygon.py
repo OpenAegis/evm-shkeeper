@@ -16,8 +16,6 @@ PUBLIC_ENDPOINTS = {
         {"url": "https://polygon-bor-rpc.publicnode.com", "operator": "publicnode"},
         # QuickNode public (unauthenticated) endpoint — https://www.quicknode.com/docs/polygon
         {"url": "https://rpc-mainnet.matic.quiknode.pro", "operator": "quicknode"},
-        # 1RPC (Automata Network) free public relay — https://www.1rpc.io (verified: batch+getLogs ok)
-        {"url": "https://1rpc.io/matic", "operator": "1rpc"},
     ],
     "amoy": [
         # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/80002

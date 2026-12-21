@@ -400,13 +400,16 @@ class TestVerification:
         )
         assert result.status == "review"
 
-    def test_reverted_transaction_signature_consistent(self, stubs):
+    def test_reverted_transaction_never_verifies(self, stubs):
+        """A reverted tx transferred zero value — never a valid payment,
+        even when every honest source agrees it exists. This is the
+        internal-transfer attack path: attacker crafts an internal transfer
+        to a deposit address inside a reverting transaction."""
         a, b = stubs(), stubs()
         for stub in (a, b):
             stub.tx_payloads[TXID] = native_tx_fixture(status=0)
         result = verify_transfer([(a.url, "op-a"), (b.url, "op-b")], TXID)
-        # both sources agree on a reverted transaction — consistent view
-        assert result.status == "verified"
+        assert result.status == "review"
 
 
 class TestVerificationEdgeCases:
@@ -423,3 +426,18 @@ class TestVerificationEdgeCases:
             [(a.url, "op-a"), (b.url, "op-b")], TXID, token_contract=contract
         )
         assert result.status == "review"
+
+    def test_lowercase_token_contract_normalized(self, stubs):
+        """LOWERCASE contract addresses (as derived from receipt comparisons
+        or operator input) must not blow up web3 address validation."""
+        contract = "0x" + "ee" * 20
+        recipient = "0x" + "ab" * 20
+        a, b = stubs(), stubs()
+        for stub in (a, b):
+            stub.tx_payloads[TXID] = token_receipt_fixture(recipient, 5000, contract)
+        result = verify_transfer(
+            [(a.url, "op-a"), (b.url, "op-b")],
+            TXID,
+            token_contract=contract.lower(),
+        )
+        assert result.status == "verified"

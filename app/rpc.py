@@ -299,6 +299,10 @@ def _fetch_tx_observation(url, txid, token_contract, timeout):
     """
     w3 = Web3(HTTPProvider(url, request_kwargs={"timeout": timeout}))
     txid_hex = txid if txid.startswith("0x") else "0x" + txid
+    if token_contract is not None:
+        # stored/filter-derived contract addresses may be lowercase; web3
+        # rejects non-checksummed input in comparison paths, normalize once
+        token_contract = Web3.to_checksum_address(token_contract)
     try:
         tx = w3.eth.get_transaction(txid_hex)
     except Exception as exc:
@@ -310,6 +314,10 @@ def _fetch_tx_observation(url, txid, token_contract, timeout):
     receipt = w3.eth.get_transaction_receipt(txid_hex)
     if receipt is None:
         return ("pending",)
+    if int(receipt["status"]) != 1:
+        # a reverted transaction transferred zero value — it is never a
+        # valid payment even when every honest source agrees it exists
+        return ("absent",)
     head = w3.eth.block_number
     confirmations = max(0, int(head) - int(tx["blockNumber"])) + 1
 

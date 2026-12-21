@@ -7,30 +7,20 @@ DB_NAME = "ethereum-shkeeper"
 
 # Authoritative public RPC endpoints, each with source attribution.
 # Verified 2026-12-21 with scanner-realistic calls (batched eth_getBlockByNumber
-# full transactions + eth_getLogs Transfer scan); evidence in docs/rpc-endpoints.md.
-# Not used (measured, evidence in docs/rpc-endpoints.md):
-#   - https://fullnode.ethereum.shkeeper.io — SHKeeper official fullnode,
-#     included as candidate per ops requirement but connection refused (unmaintained).
-#   - https://eth.llamarpc.com — HTTP 525 (Cloudflare origin down).
-#   - https://eth-mainnet.public.blastapi.io — 403/429/400 on free public tier.
+# full transactions + eth_getLogs Transfer scan); evidence, including rejected
+# and measured-dead candidates, in docs/rpc-endpoints.md.
 PUBLIC_ENDPOINTS = {
     "main": [
-        # SHKeeper official fullnode (ops-provided candidate; dead as of 2026-12-21, failover skips it)
-        {"url": "https://fullnode.ethereum.shkeeper.io", "operator": "shkeeper"},
-        # Cloudflare public Ethereum gateway — https://developers.cloudflare.com/web3/ethereum-gateway/
-        {"url": "https://cloudflare-eth.com", "operator": "cloudflare"},
         # PublicNode (Allnodes) free public endpoint — listed on https://chainlist.org/chain/1
         {"url": "https://ethereum-rpc.publicnode.com", "operator": "publicnode"},
-        # 1RPC (Automata Network) free public relay — https://www.1rpc.io
-        {"url": "https://1rpc.io/eth", "operator": "1rpc"},
+        # Flashbots Protect public RPC — https://docs.flashbots.net/flashbots-protect/quick-start
+        {"url": "https://rpc.flashbots.net", "operator": "flashbots"},
     ],
     "sepolia": [
         # PublicNode (Allnodes) free public endpoint — https://chainlist.org/chain/11155111
         {"url": "https://ethereum-sepolia-rpc.publicnode.com", "operator": "publicnode"},
-        # 1RPC (Automata Network) free public relay — https://www.1rpc.io
-        {"url": "https://1rpc.io/sepolia", "operator": "1rpc"},
-        # dRPC free public relay — https://drpc.org/public-endpoints/ethereum (verified: batch+getLogs ok)
-        {"url": "https://sepolia.drpc.org", "operator": "drpc"},
+        # ethPandaOps (Ethereum Foundation DevOps) public testnet RPC — https://ethpandaops.io
+        {"url": "https://rpc.sepolia.ethpandaops.io", "operator": "ethpandaops"},
     ],
 }
 # testnet
