@@ -35,6 +35,7 @@ class RPCStub:
         self.block_batch = False
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
+        self.traces = {}  # txid -> callTracer result tree
         self.head = 1000
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,6 +80,8 @@ class RPCStub:
                     elif method == "eth_getTransactionReceipt":
                         fixture = outer.tx_payloads.get(req["params"][0], {})
                         result = fixture.get("receipt")
+                    elif method == "debug_traceTransaction":
+                        result = outer.traces.get(req["params"][0])
                     else:
                         result = "0x0"
                     return {"jsonrpc": "2.0", "id": req.get("id"), "result": result}
@@ -441,3 +444,200 @@ class TestVerificationEdgeCases:
             token_contract=contract.lower(),
         )
         assert result.status == "verified"
+
+
+class TestInternalTraceVerification:
+    """H1: internal native transfers must be proven by debug_traceTransaction
+    (callTracer), never by matching attacker-controlled tx.input."""
+
+    def test_internal_transfer_verified_when_traces_agree(self, stubs):
+        recipient = "0x" + "ab" * 20
+        a, b = stubs(), stubs()
+        trace = {
+            "type": "CALL",
+            "from": "0x" + "cd" * 20,
+            "to": "0x" + "22" * 20,
+            "value": "0x0",
+            "calls": [
+                {
+                    "type": "CALL",
+                    "from": "0x" + "22" * 20,
+                    "to": recipient,
+                    "value": hex(10**18),
+                }
+            ],
+        }
+        for stub in (a, b):
+            stub.tx_payloads[TXID] = native_tx_fixture(
+                to="0x" + "22" * 20, value=0
+            )
+            stub.traces[TXID] = trace
+        result = verify_transfer(
+            [(a.url, "op-a"), (b.url, "op-b")],
+            TXID,
+            internal_recipient=recipient,
+        )
+        assert result.status == "verified"
+
+    def test_internal_transfer_rejected_when_reverted_subcall(self, stubs):
+        recipient = "0x" + "ab" * 20
+        a, b = stubs(), stubs()
+        trace = {
+            "type": "CALL",
+            "from": "0x" + "cd" * 20,
+            "to": "0x" + "22" * 20,
+            "value": "0x0",
+            "calls": [
+                {
+                    "type": "CALL",
+                    "from": "0x" + "22" * 20,
+                    "to": recipient,
+                    "value": hex(10**18),
+                    "error": "execution reverted",
+                }
+            ],
+        }
+        for stub in (a, b):
+            stub.tx_payloads[TXID] = native_tx_fixture(
+                to="0x" + "22" * 20, value=0
+            )
+            stub.traces[TXID] = trace
+        result = verify_transfer(
+            [(a.url, "op-a"), (b.url, "op-b")],
+            TXID,
+            internal_recipient=recipient,
+        )
+        assert result.status == "review"
+
+    def test_internal_transfer_rejected_when_trace_missing(self, stubs):
+        recipient = "0x" + "ab" * 20
+        a, b = stubs(), stubs()
+        for stub in (a, b):
+            stub.tx_payloads[TXID] = native_tx_fixture(
+                to="0x" + "22" * 20, value=0
+            )
+        result = verify_transfer(
+            [(a.url, "op-a"), (b.url, "op-b")],
+            TXID,
+            internal_recipient=recipient,
+        )
+        assert result.status == "review"
+
+    def test_delegatecall_never_counts_as_value_transfer(self):
+        from app.rpc import extract_internal_transfers
+
+        recipient = "0x" + "ab" * 20
+        trace = {
+            "type": "DELEGATECALL",
+            "to": recipient,
+            "value": hex(5 * 10**18),
+        }
+        assert extract_internal_transfers(trace) == {}
+
+
+class TestURLRedactionAndLowSeverityHardening:
+    """M1 (URL redaction), L1 (same-operator split), L2 (ValueError != absent),
+    and L4 (batch same-endpoint retry)."""
+
+    def test_endpoint_states_redacts_secret_path_and_query(self, stubs):
+        from app.rpc import sanitize_url, scrub_text
+
+        secret_url = "https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_KEY?apiKey=TOPSECRET"
+        sanitized = sanitize_url(secret_url)
+        assert "SUPER_SECRET_KEY" not in sanitized
+        assert "TOPSECRET" not in sanitized
+        assert "eth-mainnet.g.alchemy.com" in sanitized
+
+        scrubbed = scrub_text(f"HTTPError for url: {secret_url} (429)")
+        assert "SUPER_SECRET_KEY" not in scrubbed
+        assert "TOPSECRET" not in scrubbed
+
+        w3 = make_w3([(secret_url, "alchemy")])
+        states = w3.provider.endpoint_states()
+        assert states[0]["operator"] == "alchemy"
+        assert "SUPER_SECRET_KEY" not in states[0]["url"]
+        assert "TOPSECRET" not in states[0]["url"]
+
+    def test_failure_log_redacts_embedded_api_key(self, caplog, stubs):
+        dead = stubs()
+        alive = stubs()
+        dead.close()
+        keyed_dead_url = f"{dead.url}/v2/SECRET_API_TOKEN_12345"
+        w3 = make_w3([(keyed_dead_url, "dead"), (alive.url, "alive")])
+        with caplog.at_level("WARNING", logger="app.rpc"):
+            assert w3.eth.chain_id == 1
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SECRET_API_TOKEN_12345" not in joined
+
+    def test_same_operator_disagreement_fails_closed_on_tie(self, caplog, stubs):
+        """L1: two endpoints under the same operator returning conflicting
+        views must log a warning and fail closed on a tie instead of silently
+        letting first-wins mask the split."""
+        a1, a2, b = stubs(), stubs(), stubs()
+        a1.tx_payloads[TXID] = native_tx_fixture(value=10**18)
+        a2.tx_payloads[TXID] = native_tx_fixture(value=9 * 10**18)
+        b.tx_payloads[TXID] = native_tx_fixture(value=10**18)
+        with caplog.at_level("WARNING", logger="app.rpc"):
+            result = verify_transfer(
+                [(a1.url, "op-a"), (a2.url, "op-a"), (b.url, "op-b")],
+                TXID,
+            )
+        assert result.status == "review"
+        assert any("disagreed" in rec.getMessage() for rec in caplog.records)
+
+    def test_same_operator_majority_wins_with_warning(self, caplog, stubs):
+        """L1: 2-vs-1 majority within one operator resolves to the majority
+        view and still logs a warning about the dissenting endpoint."""
+        a1, a2, a3, b = stubs(), stubs(), stubs(), stubs()
+        a1.tx_payloads[TXID] = native_tx_fixture(value=9 * 10**18)
+        a2.tx_payloads[TXID] = native_tx_fixture(value=10**18)
+        a3.tx_payloads[TXID] = native_tx_fixture(value=10**18)
+        b.tx_payloads[TXID] = native_tx_fixture(value=10**18)
+        with caplog.at_level("WARNING", logger="app.rpc"):
+            result = verify_transfer(
+                [
+                    (a1.url, "op-a"),
+                    (a2.url, "op-a"),
+                    (a3.url, "op-a"),
+                    (b.url, "op-b"),
+                ],
+                TXID,
+            )
+        assert result.status == "verified"
+        assert any("disagreed" in rec.getMessage() for rec in caplog.records)
+
+    def test_value_error_rate_limit_not_treated_as_absent(self):
+        """L2: arbitrary ValueError (e.g. JSON-RPC -32005 rate limit) is an
+        error, not proof the transaction is absent."""
+        from web3.exceptions import TransactionNotFound
+        from app.rpc import _is_tx_not_found
+
+        assert _is_tx_not_found(TransactionNotFound("0x123")) is True
+        assert _is_tx_not_found(ValueError("transaction not found")) is True
+        assert _is_tx_not_found(ValueError("{'code': -32005, 'message': 'limit exceeded'}")) is False
+
+    def test_batch_retries_same_endpoint_once_before_failover(self, stubs):
+        """L4: transient error on a batch retries the same endpoint first to
+        preserve view consistency across consecutive blocks."""
+        primary = stubs()
+        backup = stubs()
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")])
+
+        real_post = w3.provider._request_session_manager.make_post_request
+        calls = {"primary": 0}
+
+        def flaky_once(uri, data, **kwargs):
+            if str(uri) == primary.url:
+                calls["primary"] += 1
+                if calls["primary"] == 1:
+                    raise requests.ConnectionError("transient reset")
+            return real_post(uri, data, **kwargs)
+
+        w3.provider._request_session_manager.make_post_request = flaky_once
+        with w3.batch_requests() as batch:
+            batch.add(w3.eth.get_block(100, False))
+            batch.add(w3.eth.get_block(101, False))
+            results = batch.execute()
+        assert len(results) == 2
+        assert calls["primary"] == 2
+        assert backup.requests == []

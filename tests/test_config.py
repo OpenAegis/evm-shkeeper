@@ -137,6 +137,61 @@ class TestResolveFullnodeEndpoints:
         with pytest.raises(ValueError, match="FULLNODE_URLS"):
             config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
 
+
+class TestStartupBlocking:
+    """M2: fewer than two independent operators must block startup, not just
+    log an error — a scanner without multi-source verification quorum is a
+    single point of compromise for deposit crediting."""
+
+    def test_single_operator_fullnode_urls_fails_fast(self, monkeypatch, ethereum_chain):
+        monkeypatch.setenv("FULLNODE_URLS", "http://a:8545|op-a")
+        with pytest.raises(ValueError, match="independent operator"):
+            config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+
+    def test_two_urls_same_operator_fails_fast(self, monkeypatch, ethereum_chain):
+        monkeypatch.setenv(
+            "FULLNODE_URLS", "http://a:8545|op-a,http://b:8545|op-a"
+        )
+        with pytest.raises(ValueError, match="independent operator"):
+            config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+
+    def test_explicit_escape_hatch_allows_single_operator(
+        self, monkeypatch, ethereum_chain
+    ):
+        monkeypatch.setenv("FULLNODE_URLS", "http://a:8545|op-a")
+        monkeypatch.setenv("ALLOW_SINGLE_OPERATOR_RPC", "true")
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert endpoints == [("http://a:8545", "op-a")]
+
+    def test_two_independent_operators_pass(self, monkeypatch, ethereum_chain):
+        monkeypatch.delenv("ALLOW_SINGLE_OPERATOR_RPC", raising=False)
+        monkeypatch.setenv(
+            "FULLNODE_URLS", "http://a:8545|op-a,http://b:8545|op-b"
+        )
+        endpoints = config_module.resolve_fullnode_endpoints(ethereum_chain, "sepolia")
+        assert len(endpoints) == 2
+
+
+class TestConfirmationDepth:
+    """H3: safe per-chain confirmation depth — the scan lag must never be
+    shallower than the verification confirmation floor, and both default to
+    the chain-specific safety value (Ethereum ≥ 12)."""
+
+    def test_scan_lag_at_least_min_confirmations(self):
+        scan_lag = int(config_module.config["BLOCK_SCAN_LAG"])
+        min_conf = int(config_module.config["VERIFICATION_MIN_CONFIRMATIONS"])
+        assert scan_lag >= min_conf
+
+    def test_ethereum_default_min_confirmations_at_least_12(self):
+        assert CHAINS["ETH"].DEFAULTS["MIN_CONFIRMATIONS"] >= 12
+        assert int(config_module.config["VERIFICATION_MIN_CONFIRMATIONS"]) >= 12
+
+    def test_every_chain_has_min_confirmations_default(self):
+        for coin, module in CHAINS.items():
+            assert module.DEFAULTS.get("MIN_CONFIRMATIONS", 0) >= 1, (
+                f"{coin} must define a safe confirmation depth"
+            )
+
     def test_loaded_config_exposes_endpoints(self):
         endpoints = config_module.config["FULLNODE_ENDPOINTS"]
         assert endpoints

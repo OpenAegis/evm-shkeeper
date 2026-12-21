@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from .config import config
 from .logging import logger
 from .models import ManualReview, Settings, TxNotifications, db
-from .rpc import verify_transfer
+from .rpc import scrub_text, trace_internal_transfers, verify_transfer
 from .token import Token, get_all_accounts, make_provider
 from .utils import chain_head, tx_input_hex
 
@@ -217,6 +217,89 @@ def notify_tx(symbol: str, txid: str, source: str, max_attempts=None) -> bool:
     return True
 
 
+# Grace period before a still-pending claim counts as abandoned: a live
+# webhook worker retries bounded attempts over ~25s, so anything pending
+# longer than this belongs to a dead thread/process (daemon threads are
+# discarded silently on interpreter shutdown — the queue must compensate).
+_PENDING_RETRY_GRACE_SECONDS = 60
+
+
+def retry_pending_notifications(batch: int = 20) -> int:
+    """Compensation loop for abandoned notification claims.
+
+    Webhook deliveries run on daemon threads with bounded attempts; when a
+    thread dies mid-flight (exception, shutdown discard) or exhausts its
+    attempts while the core is down, the (symbol, txid) claim stays
+    ``pending`` and without compensation the deposit would never reach
+    SHKeeper. The scanner loop calls this periodically: pending claims older
+    than the grace period are re-delivered (bounded attempts per pass) and
+    marked done on success. Re-claiming uses the same TTL logic as
+    ``claim_tx_notification``; a concurrent live worker cannot be double-
+    delivered because its claim is fresh and its delivery loop is still
+    inside the grace window.
+    """
+    from .tasks import drain_account  # noqa: F401 — import guards circularity parity
+
+    now = datetime.utcnow()
+    grace = timedelta(seconds=_PENDING_RETRY_GRACE_SECONDS)
+    max_attempts = int(config.get("WEBHOOK_NOTIFY_MAX_ATTEMPTS", 5)) or 1
+    retried = 0
+    try:
+        rows = (
+            TxNotifications.query.filter_by(status="pending")
+            .filter(TxNotifications.claimed_at < now - grace)
+            .limit(batch)
+            .all()
+        )
+    except Exception:
+        db.session.rollback()
+        return 0
+
+    for row in rows:
+        # Retake the stale claim atomically; skip when a fresher claimant exists.
+        reclaimed = (
+            TxNotifications.query.filter_by(
+                symbol=row.symbol, txid=row.txid, status="pending"
+            )
+            .filter(TxNotifications.claimed_at == row.claimed_at)
+            .update({"claimed_at": datetime.utcnow()}, synchronize_session=False)
+        )
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            continue
+        if not reclaimed:
+            continue
+        retried += 1
+        try:
+            delivered = walletnotify_shkeeper(
+                row.symbol, row.txid, max_attempts=max_attempts
+            )
+        except Exception as exc:
+            logger.warning(
+                "Pending notification retry crashed for %s/%s: %s",
+                row.symbol,
+                row.txid,
+                scrub_text(exc),
+            )
+            continue
+        if delivered:
+            logger.warning(
+                "Compensated abandoned notification %s/%s",
+                row.symbol,
+                row.txid,
+            )
+            complete_tx_notification(row.symbol, row.txid)
+        else:
+            logger.warning(
+                "Pending notification %s/%s still undeliverable, retry deferred",
+                row.symbol,
+                row.txid,
+            )
+    return retried
+
+
 def _should_drain(sender: str, recipient: str, accounts: set, ref_block: int) -> bool:
     return (
         recipient in accounts
@@ -238,16 +321,26 @@ def _is_incoming(sender: str, recipient: str, accounts: set) -> bool:
 # periodically.
 
 
+def _effective_min_confirmations() -> int:
+    """Confirmation floor applied to both scanner lag and payment verification:
+    always the stricter of BLOCK_SCAN_LAG and VERIFICATION_MIN_CONFIRMATIONS."""
+    return max(
+        int(config.get("BLOCK_SCAN_LAG", 0)),
+        int(config.get("VERIFICATION_MIN_CONFIRMATIONS", 1)),
+    )
+
+
 def _verification_kwargs():
     return {
         "endpoints": config["FULLNODE_ENDPOINTS"],
         "timeout": int(config["VERIFICATION_TIMEOUT"]),
         "min_operators": int(config["VERIFICATION_MIN_OPERATORS"]),
-        "min_confirmations": int(config["VERIFICATION_MIN_CONFIRMATIONS"]),
+        "min_confirmations": _effective_min_confirmations(),
     }
 
 
-def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> bool:
+def verify_incoming_payment(symbol, txid, recipient, token_contract=None,
+                            internal_recipient=None) -> bool:
     """Multi-source verification gate for one incoming payment.
 
     Returns True only when enough independent operators agree on the
@@ -259,6 +352,7 @@ def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> boo
         endpoints,
         txid,
         token_contract=token_contract,
+        internal_recipient=internal_recipient,
         **kwargs,
     )
     if result.status == "verified":
@@ -270,10 +364,12 @@ def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> boo
         symbol,
         txid,
         recipient,
-        result.detail,
+        scrub_text(result.detail),
     )
     try:
         existing = ManualReview.query.filter_by(txid=txid, symbol=symbol).first()
+        prefix = "[internal] " if internal_recipient else ""
+        reason = (prefix + scrub_text(result.detail))[:490]
         if existing is None:
             db.session.add(
                 ManualReview(
@@ -281,12 +377,12 @@ def verify_incoming_payment(symbol, txid, recipient, token_contract=None) -> boo
                     symbol=symbol,
                     recipient=recipient,
                     contract_address=token_contract,
-                    reason=result.detail[:490],
+                    reason=reason,
                     status="pending",
                 )
             )
         else:
-            existing.reason = result.detail[:490]
+            existing.reason = reason
             db.session.add(existing)
         db.session.commit()
     except Exception:
@@ -313,10 +409,17 @@ def recheck_manual_reviews() -> None:
             token_contract = get_token_entry_contract(review.symbol)
         kwargs = _verification_kwargs()
         endpoints = kwargs.pop("endpoints")
+        internal_recipient = (
+            review.recipient
+            if token_contract is None
+            and (review.reason or "").startswith("[internal]")
+            else None
+        )
         result = verify_transfer(
             endpoints,
             review.txid,
             token_contract=token_contract,
+            internal_recipient=internal_recipient,
             **kwargs,
         )
         if result.status != "verified":
@@ -402,7 +505,16 @@ def process_internal_transactions(
     token_addresses: list[str],
     block_txs: list[str],
 ) -> None:
-    """Detect internal ETH transfers inside contract input data."""
+    """Detect internal ETH transfers inside contract input data.
+
+    tx.input is attacker-controlled calldata: containing a deposit address
+    as bytes proves nothing about actual fund movement. Every candidate is
+    therefore checked against ``debug_traceTransaction`` (callTracer) and
+    only internal calls that actually delivered >0 wei to one of our
+    addresses in a non-reverted frame are reported. If the trace call
+    itself fails the payment is NOT notified — verification is failed
+    closed, the scanner does not fall back to trusting calldata.
+    """
     if not config.get("ENABLE_INTERNAL_TX_SCAN"):
         return
 
@@ -420,8 +532,6 @@ def process_internal_transactions(
     transactions = block["transactions"] if isinstance(block, dict) else block.transactions
     block_number = block["number"] if isinstance(block, dict) else block.number
 
-    block_internal_txs = []
-
     for transaction in transactions:
         tx_to = transaction.get("to")
         if tx_to is None:
@@ -434,8 +544,33 @@ def process_internal_transactions(
         if len(tx_input) <= 6:
             continue
 
+        matched_fragments = []
         for _end_index, (_idx, found_address) in automaton.iter(tx_input):
-            full_address = f"0x{found_address}"
+            if found_address not in matched_fragments:
+                matched_fragments.append(found_address)
+        if not matched_fragments:
+            continue
+
+        # Calldata candidates matched — verify actual internal value arrival
+        # via the transaction trace before anything else. Each candidate is
+        # attributed per transaction, so same-block drains or multiple
+        # references never cancel or over-count each other.
+        txid = transaction["hash"].hex()
+        trace_error = None
+        try:
+            transfers = trace_internal_transfers(w3, txid)
+        except Exception as exc:
+            transfers = None
+            trace_error = scrub_text(f"{type(exc).__name__}: {exc}")
+            logger.warning(
+                "Internal-transfer trace unavailable for tx %s (%s); "
+                "notifying nothing — verification is fail-closed",
+                txid,
+                trace_error,
+            )
+
+        for fragment in matched_fragments:
+            full_address = f"0x{fragment}"
             address_lower = full_address.lower()
 
             if address_lower in block_txs:
@@ -447,24 +582,39 @@ def process_internal_transactions(
                 )
                 continue
 
-            if address_lower in block_internal_txs:
+            if transfers is None:
                 logger.warning(
-                    "Duplicate internal tx to %s in block %s skipped",
+                    "Candidate internal tx %s to %s not notified: trace failed",
+                    txid,
                     full_address,
-                    block_number,
+                )
+                continue
+
+            delivered_wei = transfers.get(address_lower, 0)
+            if delivered_wei <= 0:
+                logger.warning(
+                    "Internal tx %s mentions %s in calldata but trace shows "
+                    "no actual value delivery — ignoring attacker-controlled input",
+                    txid,
+                    full_address,
                 )
                 continue
 
             logger.warning(
-                "Found internal tx %s to %s",
-                transaction["hash"].hex(),
+                "Found internal tx %s to %s, trace-proven delivery %s wei",
+                txid,
                 full_address,
+                delivered_wei,
             )
-            block_internal_txs.append(address_lower)
-            txid = transaction["hash"].hex()
             # internal transfers are incoming payments by construction —
-            # they must pass the same multi-source verification gate
-            if verify_incoming_payment(config["COIN_SYMBOL"], txid, full_address):
+            # they must pass the same multi-source verification gate, and the
+            # verifier additionally re-traces the transaction per operator.
+            if verify_incoming_payment(
+                config["COIN_SYMBOL"],
+                txid,
+                full_address,
+                internal_recipient=full_address,
+            ):
                 notify_tx(config["COIN_SYMBOL"], normalize_tx_hash(txid), "scanner")
             break
 
@@ -523,6 +673,87 @@ def _save_last_block(app, block_number: int) -> None:
         db.session.close()
 
 
+def _save_last_block_hash(app, block_number: int, block_hash) -> None:
+    """Persist the hash of the last scanned block for reorg detection."""
+    row = Settings.query.filter_by(name="last_block_hash").first()
+    if row is None:
+        row = Settings(name="last_block_hash", value="")
+    row.value = f"{block_number}:{block_hash}"
+
+    with app.app_context():
+        db.session.add(row)
+        db.session.commit()
+        db.session.close()
+
+
+def _load_last_block_hash() -> tuple:
+    """Return (block_number, hash) of the persisted scan cursor hash, or
+    (None, None) when no hash has ever been stored."""
+    row = Settings.query.filter_by(name="last_block_hash").first()
+    if not row or not row.value or ":" not in row.value:
+        return None, None
+    number, _, stored_hash = row.value.partition(":")
+    try:
+        return int(number), stored_hash
+    except ValueError:
+        return None, None
+
+
+def detect_and_rollback_reorg(app, last_checked_block: int) -> int:
+    """Compare the chain's current view of ``last_checked_block`` with the
+    hash persisted after scanning it. On mismatch the scanner must rewind:
+    the cursor is monotonic by construction, so an on-chain reorg would
+    otherwise silently lose the replacement transactions (or credit payments
+    from the orphaned branch).
+
+    Rewinds by ``REORG_LOOKBACK_BLOCKS`` blocks (never below 0) and persists
+    the lowered cursor; dedup claims keep re-scanning idempotent.
+    """
+    stored_number, stored_hash = _load_last_block_hash()
+    if stored_number is None or stored_number != last_checked_block:
+        return last_checked_block
+
+    try:
+        block = w3.eth.get_block(last_checked_block)
+    except Exception as exc:
+        logger.warning(
+            "Reorg check failed for block %s: %s",
+            last_checked_block,
+            scrub_text(exc),
+        )
+        return last_checked_block
+    if block is None:
+        return last_checked_block
+
+    current_hash = block["hash"].hex() if hasattr(block["hash"], "hex") else str(block["hash"])
+    if current_hash == stored_hash:
+        return last_checked_block
+
+    lookback = int(config.get("REORG_LOOKBACK_BLOCKS", 12))
+    rewound = max(0, last_checked_block - lookback)
+    logger.warning(
+        "Chain reorg detected at block %s (stored hash %s != current %s); "
+        "rewinding scan cursor to %s for rescan",
+        last_checked_block,
+        stored_hash,
+        current_hash,
+        rewound,
+    )
+    _save_last_block(app, rewound)
+    # The stored hash no longer matches anything meaningful; clear it so the
+    # next iteration re-anchors on the replacement branch.
+    row = Settings.query.filter_by(name="last_block_hash").first()
+    if row is not None:
+        row.value = ""
+        try:
+            with app.app_context():
+                db.session.add(row)
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+    return rewound
+
+
 def _init_last_block(app) -> None:
     already_set = Settings.query.filter_by(name="last_block").first()
     locked = config["LAST_BLOCK_LOCKED"].lower() == "true"
@@ -551,9 +782,10 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
     token_names = list(config["TOKENS"][network].keys())
     token_addresses = _token_contract_addresses()
     batch_size = int(config["BLOCK_SCANNER_BATCH_SIZE"])
-    scan_lag = int(config["BLOCK_SCAN_LAG"])
+    scan_lag = _effective_min_confirmations()
 
     while True:
+        last_checked_block = detect_and_rollback_reorg(app, last_checked_block)
         latest_block = chain_head(w3)
         target_block = max(0, latest_block - scan_lag)
 
@@ -589,7 +821,14 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
                     recheck_manual_reviews()
                 except Exception as exc:
                     logger.warning("Manual review recheck failed: %s", exc)
+                try:
+                    retry_pending_notifications()
+                except Exception as exc:
+                    logger.warning(
+                        "Pending notification retry failed: %s", scrub_text(exc)
+                    )
 
+            last_block_hash = None
             with w3.batch_requests() as batch:
                 for block_num in range(start, end + 1):
                     batch.add(w3.eth.get_block(block_num, True))
@@ -602,11 +841,22 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
                         token_addresses,
                         block_txs,
                     )
+                    bhash = (
+                        block.get("hash")
+                        if isinstance(block, dict)
+                        else getattr(block, "hash", None)
+                    )
+                    if bhash is not None:
+                        last_block_hash = (
+                            bhash.hex() if hasattr(bhash, "hex") else str(bhash)
+                        )
 
             process_token_transfers(token_names, accounts, start, end)
 
             last_checked_block = end
             _save_last_block(app, end)
+            if last_block_hash is not None:
+                _save_last_block_hash(app, end, last_block_hash)
 
         time.sleep(check_interval)
 
