@@ -7,13 +7,17 @@ connection refused, HTTP 429/500, batch 400, rate-limit RPC errors.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import Mock
 
 import pytest
 import requests
 from web3 import Web3
 
+from app import events
 from app.rpc import (
     FailoverHTTPProvider,
+    RPCRequestTooLarge,
+    RPCScanEndpointChanged,
     normalize_endpoints,
     parse_endpoints_env,
     verify_transfer,
@@ -33,10 +37,16 @@ class RPCStub:
     def __init__(self):
         self.mode = "ok"
         self.block_batch = False
+        self.max_batch_size = None
+        self.batch_size_error = {"code": -32003, "message": "response too large"}
+        self.max_log_range = None
+        self.log_limit_addresses = None
+        self.rate_limit_message = "limit exceeded"
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
         self.traces = {}  # txid -> callTracer result tree
         self.head = 1000
+        self.missing_blocks = set()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -66,14 +76,39 @@ class RPCStub:
                         return {
                             "jsonrpc": "2.0",
                             "id": req.get("id"),
-                            "error": {"code": -32005, "message": "limit exceeded"},
+                            "error": {"code": -32005, "message": outer.rate_limit_message},
                         }
                     if method == "eth_chainId":
                         result = CHAIN_ID_HEX
                     elif method == "eth_blockNumber":
                         result = hex(outer.head)
                     elif method == "eth_getBlockByNumber":
-                        result = {"number": req["params"][0], "transactions": []}
+                        number = int(req["params"][0], 16)
+                        result = None if number in outer.missing_blocks else {
+                            "number": hex(number),
+                            "hash": f"0x{number:064x}",
+                            "parentHash": f"0x{max(number - 1, 0):064x}",
+                            "transactions": [],
+                        }
+                    elif method == "eth_getLogs":
+                        query = req["params"][0]
+                        addresses = query.get("address", [])
+                        if outer.log_limit_addresses is not None and (
+                            len(addresses) > 1 or outer.log_limit_addresses.intersection(addresses)
+                        ):
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": req.get("id"),
+                                "error": {"code": -32005, "message": "query returned more than 10000 results"},
+                            }
+                        size = int(query["toBlock"], 16) - int(query["fromBlock"], 16) + 1
+                        if outer.max_log_range is not None and size > outer.max_log_range:
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": req.get("id"),
+                                "error": {"code": -32602, "message": "maximum block range is 1"},
+                            }
+                        result = []
                     elif method == "eth_getTransactionByHash":
                         fixture = outer.tx_payloads.get(req["params"][0], {})
                         result = fixture.get("tx")
@@ -92,7 +127,12 @@ class RPCStub:
                         handler.end_headers()
                         handler.wfile.write(b"batch rejected")
                         return
-                    response = json.dumps([answer(r) for r in payload]).encode()
+                    results = [answer(r) for r in payload]
+                    if outer.max_batch_size is not None:
+                        for item in results[outer.max_batch_size:]:
+                            del item["result"]
+                            item["error"] = outer.batch_size_error
+                    response = json.dumps(results).encode()
                 else:
                     response = json.dumps(answer(payload)).encode()
                 handler.send_response(200)
@@ -203,6 +243,146 @@ class TestFailover:
         limited.mode = "ratelimit"
         w3 = make_w3([(limited.url, "a"), (alive.url, "b")])
         assert w3.eth.chain_id == 1
+
+    @pytest.mark.parametrize("method, mode, message", [
+        ("logs", "ratelimit", "limit exceeded"),
+        ("batch", "ratelimit", "limit exceeded"),
+        ("batch", "ratelimit", "batch rate limit exceeded"),
+        ("logs", "ratelimit", "provider quota exhausted"),
+        ("logs", "ratelimit", "too many requests"),
+        ("logs", "429", None),
+        ("batch", "429", None),
+    ])
+    def test_scan_rate_limits_cool_down_and_switch_endpoint(self, stubs, method, mode, message):
+        primary, backup = stubs(), stubs()
+        backup.head = 990
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")], cooldown=60)
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == primary.head
+            primary.mode = mode
+            primary.rate_limit_message = message
+            with pytest.raises(RPCScanEndpointChanged):
+                if method == "batch":
+                    with w3.batch_requests() as batch:
+                        batch.add(w3.eth.get_block(100, True))
+                        batch.execute()
+                else:
+                    w3.eth.get_logs({"fromBlock": 100, "toBlock": 101})
+        assert [endpoint.url for endpoint in w3.provider._ordered_states()] == [backup.url]
+        assert backup.requests == primary.requests[1:]
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == backup.head
+
+    def test_scan_splits_on_serving_endpoint_before_trying_another(self, stubs):
+        limited, backup = stubs(), stubs()
+        limited.max_log_range = 1
+        limited.block_batch = True
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        addresses = ["0x" + "1" * 40, "0x" + "2" * 40]
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == limited.head
+            with pytest.raises(RPCRequestTooLarge), w3.batch_requests() as batch:
+                batch.add(w3.eth.get_block(100, True))
+                batch.execute()
+            with pytest.raises(RPCRequestTooLarge):
+                w3.eth.get_logs({"fromBlock": 100, "toBlock": 101, "address": addresses})
+            assert w3.eth.get_logs({"fromBlock": 100, "toBlock": 100, "address": addresses}) == []
+        assert not backup.requests
+        assert limited.requests[-1]["params"][0]["address"] == addresses
+
+    @pytest.mark.parametrize("error", [
+        {"code": -32003, "message": "response too large"},
+        {"code": -32011, "message": "The batch response was too large"},
+    ], ids=["geth", "reth"])
+    def test_scan_splits_batch_response_size_error(self, stubs, monkeypatch, error):
+        limited, backup = stubs(), stubs()
+        limited.max_batch_size = 1
+        limited.batch_size_error = error
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        monkeypatch.setattr(events, "w3", w3)
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == limited.head
+            assert [block["number"] for block in events._get_scan_blocks(100, 101)] == [100, 101]
+        assert not backup.requests
+        assert [[item["params"] for item in batch] for batch in limited.requests[1:]] == [
+            [["0x64", True], ["0x65", True]], [["0x64", True]], [["0x65", True]],
+        ]
+
+    @pytest.mark.parametrize("single_contract_over_limit", [False, True])
+    def test_scan_splits_single_block_logs_by_contract(self, stubs, monkeypatch, single_contract_over_limit):
+        limited, backup = stubs(), stubs()
+        first, second = ["0x" + digit * 40 for digit in ("1", "2")]
+        limited.log_limit_addresses = {second} if single_contract_over_limit else set()
+        backup.log_limit_addresses = limited.log_limit_addresses
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        monkeypatch.setattr(events, "w3", w3)
+        monkeypatch.setattr("app.create_app", Mock())
+        monkeypatch.setattr(events, "_token_contracts", lambda _: {first: ["A"], second: ["B"]})
+        monkeypatch.setattr(events, "get_all_accounts", set)
+        monkeypatch.setattr(events, "_get_scan_blocks", lambda start, end: [{"number": end, "hash": end}])
+        monkeypatch.setattr(events, "_load_last_block_hash", lambda: (None, None))
+        monkeypatch.setitem(events.config, "BLOCK_SCAN_LAG", 2)
+        monkeypatch.setitem(events.config, "VERIFICATION_MIN_CONFIRMATIONS", 2)
+        monkeypatch.setitem(events.config, "VERIFICATION_RECHECK_EVERY_BLOCKS", 100)
+        monkeypatch.setattr(events, "time", Mock(sleep=Mock(side_effect=InterruptedError)))
+        save, native = Mock(), Mock()
+        monkeypatch.setattr(events, "_save_last_block", save)
+        monkeypatch.setattr(events, "process_block", native)
+
+        if single_contract_over_limit:
+            with pytest.raises(RPCRequestTooLarge):
+                events.log_loop(997, 6)
+            save.assert_not_called()
+            native.assert_not_called()
+        else:
+            with pytest.raises(InterruptedError):
+                events.log_loop(997, 6)
+            assert save.call_args.args[1] == 998
+            native.assert_called_once()
+            assert not backup.requests
+
+        assert [req["params"][0] for req in limited.requests if req["method"] == "eth_getLogs"] == [
+            {"fromBlock": "0x3e6", "toBlock": "0x3e6", "address": addresses, "topics": [events.TRANSFER_TOPIC]}
+            for addresses in ([first, second], [first], [second])
+        ]
+
+    def test_scan_discards_response_if_serving_endpoint_changes(self, stubs):
+        primary, backup = stubs(), stubs()
+        backup.head = 990
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")])
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == primary.head
+            primary.mode = "500"
+            with pytest.raises(RPCScanEndpointChanged):
+                w3.eth.get_logs({"fromBlock": 998, "toBlock": 998})
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == backup.head
+        assert [request["method"] for request in backup.requests] == ["eth_getLogs", "eth_blockNumber"]
+
+    def test_scan_switches_endpoint_when_saved_anchor_is_missing(self, stubs, monkeypatch):
+        primary, backup = stubs(), stubs()
+        primary.missing_blocks = {997}
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")], cooldown=60)
+        monkeypatch.setattr(events, "w3", w3)
+        monkeypatch.setattr("app.create_app", Mock())
+        monkeypatch.setattr(events, "_token_contracts", lambda _: {})
+        monkeypatch.setattr(events, "get_all_accounts", set)
+        monkeypatch.setattr(events, "_load_last_block_hash", lambda: (997, f"{997:064x}"))
+        monkeypatch.setitem(events.config, "BLOCK_SCAN_LAG", 2)
+        monkeypatch.setitem(events.config, "VERIFICATION_MIN_CONFIRMATIONS", 2)
+        monkeypatch.setattr(events, "time", Mock(sleep=Mock(side_effect=[None, InterruptedError])))
+        save = Mock()
+        monkeypatch.setattr(events, "_save_last_block", save)
+
+        with pytest.raises(InterruptedError):
+            events.log_loop(997, 6)
+
+        assert [request["method"] for request in primary.requests] == ["eth_blockNumber", "eth_getBlockByNumber"]
+        assert [request["method"] for request in backup.requests[:2]] == ["eth_blockNumber", "eth_getBlockByNumber"]
+        assert primary.requests[1]["params"] == backup.requests[1]["params"] == ["0x3e5", False]
+        assert backup.requests[2][0]["params"] == ["0x3e6", True]
+        assert [state.url for state in w3.provider._ordered_states()] == [backup.url]
+        assert [call.args[1:] for call in save.call_args_list] == [(998, f"{998:064x}")]
 
     def test_all_endpoints_down_raises_after_trying_all(self, stubs):
         one = stubs()
@@ -633,11 +813,13 @@ class TestURLRedactionAndLowSeverityHardening:
                     raise requests.ConnectionError("transient reset")
             return real_post(uri, data, **kwargs)
 
-        w3.provider._request_session_manager.make_post_request = flaky_once
-        with w3.batch_requests() as batch:
-            batch.add(w3.eth.get_block(100, False))
-            batch.add(w3.eth.get_block(101, False))
-            results = batch.execute()
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == primary.head
+            w3.provider._request_session_manager.make_post_request = flaky_once
+            with w3.batch_requests() as batch:
+                batch.add(w3.eth.get_block(100, False))
+                batch.add(w3.eth.get_block(101, False))
+                results = batch.execute()
         assert len(results) == 2
         assert calls["primary"] == 2
         assert backup.requests == []

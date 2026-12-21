@@ -135,7 +135,7 @@ config = {
     "VERIFICATION_RECHECK_EVERY_BLOCKS": int(
         os.environ.get("VERIFICATION_RECHECK_EVERY_BLOCKS", "50")
     ),
-    "CHECK_NEW_BLOCK_EVERY_SECONDS": os.environ.get("CHECK_NEW_BLOCK_EVERY_SECONDS", 2),
+    "CHECK_NEW_BLOCK_EVERY_SECONDS": os.environ.get("CHECK_NEW_BLOCK_EVERY_SECONDS", 6),
     "TOKENS": _chain.TOKENS,
     "DEBUG": os.environ.get("DEBUG", False),
     "LOGGING_LEVEL": os.environ.get("LOGGING_LEVEL", "INFO"),
