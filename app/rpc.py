@@ -68,7 +68,7 @@ def _request_size_error(method, error):
     message = str(error.get("message", "")).strip().lower()
     if any(phrase in message for phrase in (
         "query returned more than", "too many results", "too many logs", "exceeds max results",
-        "response size exceeded", "response too large", "log response size",
+        "response size exceeded", "response too large", "response was too large", "log response size",
     )):
         return True
 

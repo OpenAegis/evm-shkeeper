@@ -38,6 +38,7 @@ class RPCStub:
         self.mode = "ok"
         self.block_batch = False
         self.max_batch_size = None
+        self.batch_size_error = {"code": -32003, "message": "response too large"}
         self.max_log_range = None
         self.log_limit_addresses = None
         self.rate_limit_message = "limit exceeded"
@@ -120,7 +121,7 @@ class RPCStub:
                     if outer.max_batch_size is not None:
                         for item in results[outer.max_batch_size:]:
                             del item["result"]
-                            item["error"] = {"code": -32003, "message": "response too large"}
+                            item["error"] = outer.batch_size_error
                     response = json.dumps(results).encode()
                 else:
                     response = json.dumps(answer(payload)).encode()
@@ -278,9 +279,14 @@ class TestFailover:
         assert not backup.requests
         assert limited.requests[-1]["params"][0]["address"] == addresses
 
-    def test_scan_splits_geth_batch_response_size_error(self, stubs, monkeypatch):
+    @pytest.mark.parametrize("error", [
+        {"code": -32003, "message": "response too large"},
+        {"code": -32011, "message": "The batch response was too large"},
+    ], ids=["geth", "reth"])
+    def test_scan_splits_batch_response_size_error(self, stubs, monkeypatch, error):
         limited, backup = stubs(), stubs()
         limited.max_batch_size = 1
+        limited.batch_size_error = error
         w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
         monkeypatch.setattr(events, "w3", w3)
         with w3.provider.consistent_scan():
