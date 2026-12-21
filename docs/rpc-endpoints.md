@@ -15,6 +15,8 @@
   (default 2), `VERIFICATION_TIMEOUT` (default 20),
   `VERIFICATION_MIN_CONFIRMATIONS` (default 1),
   `VERIFICATION_RECHECK_EVERY_BLOCKS` (default 50).
+- `CHECK_NEW_BLOCK_EVERY_SECONDS` (default 6) and `BLOCK_SCAN_LAG` (default 2).
+  `BLOCK_SCANNER_BATCH_SIZE` overrides the chain-specific upper limit.
 
 ## Failover behaviour
 
@@ -27,8 +29,39 @@ a recovered source rejoins rotation. `eth_sendRawTransaction` never fails over
 (a lost response after broadcast must surface to the caller, not be blindly
 resubmitted).
 
+## Scanner request budget
+
+The scanner still fetches every full block for native payments in one
+JSON-RPC batch, plus one `eth_getLogs` per batch for all configured ERC-20
+contracts and aliases. On an RPC size-limit error it bisects the inclusive
+range; providers rejecting block batches completely can serve individual full
+blocks. An irreducible log error leaves the cursor unchanged. The scanner
+re-reads the head if the serving endpoint changes rather than mixing blocks
+and logs from different endpoints. It rejects missing blocks, broken parent
+links within a poll, and logs whose block hash does not match the full block.
+Scan lag is still the main protection against shallow reorgs; the scanner
+does not rewind committed blocks after a deeper reorg.
+
+Estimated mainnet reads, in thousands/day, when caught up and not splitting
+or retrying (before deposit verification, sweeps, and balance refresh):
+
+| Chain | Batch cap | Seconds/block used | HTTP | JSON-RPC calls | Discovery wait estimate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ethereum | 4 | 12 | 28.8 | 28.8 | 30 s |
+| BNB Smart Chain | 32 | 0.45 | 43.2 | 220.8 | 6.9 s |
+| Polygon | 16 | 1.5 | 43.2 | 86.4 | 9 s |
+| Arbitrum One | 32 | 0.25–0.293 | 43.2 | 323.7–374.4 | 6.5–6.6 s |
+| OP Mainnet | 12 | 2 | 43.2 | 72.0 | 10 s |
+| Avalanche C-Chain | 16 | 0.8–1.2 | 43.2 | 100.8–136.8 | 7.6–8.4 s |
+
+With healthy endpoints and a caught-up scanner, the wait from block inclusion
+to the next eligible scan is up to one polling interval after two more blocks
+arrive, about four seconds longer than before. RPC processing, payment
+verification, notification delivery, irregular block times, and recovery from
+backlog or RPC failure are additional; this is not an end-to-end callback SLA.
+
 The default rotation contains only endpoints measured working with the
-scanner's real call pattern. Known-dead or scanner-incompatible candidates are
+previous scanner call pattern. Known-dead or scanner-incompatible candidates are
 deliberately excluded from defaults and documented below with evidence; they
 can be re-added explicitly through `FULLNODE_URLS` when they become usable.
 
@@ -46,10 +79,10 @@ not be used to satisfy the operator count.
 
 ## Default endpoint inventory and sources
 
-Probed 2026-12-21 with the scanner's real call pattern: a JSON-RPC **batch**
+Probed 2026-12-21 with the previous scanner's call pattern: a JSON-RPC **batch**
 of `eth_getBlockByNumber` (full transactions) covering the chain's
-`BLOCK_SCANNER_BATCH_SIZE` plus `eth_getLogs` with the ERC-20 Transfer topic
-filter over the same block range.
+then-default batch size plus `eth_getLogs` with the ERC-20 Transfer topic
+and a single contract filter over the same block range.
 
 ### Ethereum mainnet (chainId 1)
 

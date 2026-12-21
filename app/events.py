@@ -9,8 +9,8 @@ from sqlalchemy.exc import IntegrityError
 from .config import config
 from .logging import logger
 from .models import ManualReview, Settings, TxNotifications, db
-from .rpc import verify_transfer
-from .token import Token, get_all_accounts, make_provider
+from .rpc import RPCRequestTooLarge, RPCScanEndpointChanged, TRANSFER_TOPIC, verify_transfer
+from .token import get_all_accounts, make_provider
 from .utils import chain_head, tx_input_hex
 
 HEX_TXID = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
@@ -35,17 +35,15 @@ def _network_key() -> str:
     return config["CURRENT_NETWORK"]
 
 
-def _token_contract_addresses() -> list[str]:
-    """Collect contract addresses of all configured tokens on active network,
-    including deprecated alias deployments."""
+def _token_contracts(network):
     from .config import iter_token_contracts
 
-    network = _network_key()
-    addresses = []
+    contracts = {}
     for token in config["TOKENS"][network]:
         for entry in iter_token_contracts(token):
-            addresses.append(entry["contract_address"])
-    return addresses
+            address = entry["contract_address"]
+            contracts.setdefault(w3.to_checksum_address(address), []).append(token)
+    return contracts
 
 
 def handle_event(transaction) -> None:
@@ -469,48 +467,69 @@ def process_internal_transactions(
             break
 
 
-def process_token_transfers(
-    token_names: list[str],
-    accounts: set,
-    start_block: int,
-    end_block: int,
-) -> None:
-    from .config import iter_token_contracts
+def _get_scan_blocks(start, end):
+    try:
+        with w3.batch_requests() as batch:
+            for number in range(start, end + 1):
+                batch.add(w3.eth.get_block(number, True))
+            return batch.execute()
+    except RPCRequestTooLarge:
+        if start == end:
+            return [w3.eth.get_block(start, True)]
+        middle = (start + end) // 2
+        return _get_scan_blocks(start, middle) + _get_scan_blocks(middle + 1, end)
 
-    for token_name in token_names:
-        for contract_entry in iter_token_contracts(token_name):
-            token_instance = Token(token_name, contract_entry=contract_entry)
-            transfers = token_instance.get_all_transfers(start_block, end_block)
 
-            for transaction in transfers:
-                from_addr = token_instance.provider.to_checksum_address(
-                    transaction["from"]
+def _get_transfer_logs(addresses, start, end):
+    if not addresses:
+        return []
+    try:
+        return w3.eth.get_logs({
+            "fromBlock": start, "toBlock": end,
+            "address": addresses, "topics": [TRANSFER_TOPIC],
+        })
+    except RPCRequestTooLarge:
+        if start == end:
+            raise
+        middle = (start + end) // 2
+        return _get_transfer_logs(addresses, start, middle) + _get_transfer_logs(addresses, middle + 1, end)
+
+
+def _validate_scan_batch(start, end, blocks, logs, previous_hash):
+    if [block["number"] for block in blocks] != list(range(start, end + 1)):
+        raise RuntimeError("RPC did not return every block in the requested range")
+    if (
+        (previous_hash is not None and blocks[0]["parentHash"] != previous_hash)
+        or any(block["hash"] != following["parentHash"] for block, following in zip(blocks, blocks[1:]))
+    ):
+        raise RuntimeError("RPC returned blocks from different forks")
+
+    hashes = {block["number"]: block["hash"] for block in blocks}
+    for log in logs:
+        if log.get("removed") or log["blockNumber"] not in hashes or hashes[log["blockNumber"]] != log["blockHash"]:
+            raise RuntimeError("RPC returned logs from outside the scanned chain")
+
+
+def process_token_transfers(contracts, accounts, transfers, end_block):
+    for log in transfers:
+        address = w3.to_checksum_address(log["address"])
+        if address not in contracts:
+            continue
+        from_addr = w3.to_checksum_address("0x" + log["topics"][1].hex()[24:])
+        to_addr = w3.to_checksum_address("0x" + log["topics"][2].hex()[24:])
+        if from_addr not in accounts and to_addr not in accounts:
+            continue
+
+        handle_event(log)
+        txid = log["transactionHash"].hex()
+        for token_name in contracts[address]:
+            if _is_incoming(from_addr, to_addr, accounts):
+                handle_incoming_payment(
+                    token_name, txid, from_addr, to_addr, accounts, end_block,
+                    token_contract=address,
                 )
-                to_addr = token_instance.provider.to_checksum_address(
-                    transaction["to"]
-                )
-
-                if from_addr not in accounts and to_addr not in accounts:
-                    continue
-
-                handle_event(transaction)
-                if _is_incoming(from_addr, to_addr, accounts):
-                    handle_incoming_payment(
-                        token_name,
-                        transaction["txid"],
-                        from_addr,
-                        to_addr,
-                        accounts,
-                        end_block,
-                        token_contract=contract_entry["contract_address"],
-                    )
-                else:
-                    # Notifications always use the canonical token name: alias
-                    # deployments are legacy variants of the same asset and the
-                    # core only knows the canonical crypto.
-                    notify_tx(
-                        token_name, normalize_tx_hash(transaction["txid"]), "scanner"
-                    )
+            else:
+                notify_tx(token_name, normalize_tx_hash(txid), "scanner")
 
 
 def _save_last_block(app, block_number: int) -> None:
@@ -547,66 +566,51 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
     app = create_app()
     app.app_context().push()
 
-    network = _network_key()
-    token_names = list(config["TOKENS"][network].keys())
-    token_addresses = _token_contract_addresses()
+    contracts = _token_contracts(_network_key())
+    token_addresses = list(contracts)
     batch_size = int(config["BLOCK_SCANNER_BATCH_SIZE"])
     scan_lag = int(config["BLOCK_SCAN_LAG"])
 
     while True:
-        latest_block = chain_head(w3)
-        target_block = max(0, latest_block - scan_lag)
+        try:
+            with w3.provider.consistent_scan():
+                latest_block = chain_head(w3)
+                target_block = max(0, latest_block - scan_lag)
+                accounts = set(get_all_accounts())
+                previous_hash = None
 
-        accounts = set(get_all_accounts())
-
-        if last_checked_block > latest_block:
-            logger.warning(
-                "last_checked_block (%s) > chain head (%s), waiting",
-                last_checked_block,
-                latest_block,
-            )
-            time.sleep(check_interval)
-            continue
-
-        if last_checked_block >= target_block:
-            logger.debug(
-                "Within %s blocks of head (checked=%s, head=%s), waiting",
-                scan_lag,
-                last_checked_block,
-                latest_block,
-            )
-            time.sleep(check_interval)
-            continue
-
-        while last_checked_block < target_block:
-            start = last_checked_block + 1
-            end = min(last_checked_block + batch_size, target_block)
-
-            logger.warning("Scanning blocks %s - %s", start, end)
-
-            if end % int(config["VERIFICATION_RECHECK_EVERY_BLOCKS"]) < batch_size:
-                try:
-                    recheck_manual_reviews()
-                except Exception as exc:
-                    logger.warning("Manual review recheck failed: %s", exc)
-
-            with w3.batch_requests() as batch:
-                for block_num in range(start, end + 1):
-                    batch.add(w3.eth.get_block(block_num, True))
-
-                for block in batch.execute():
-                    block_txs = process_block(block, accounts, end)
-                    process_internal_transactions(
-                        block,
-                        accounts,
-                        token_addresses,
-                        block_txs,
+                if last_checked_block > latest_block:
+                    logger.warning(
+                        "last_checked_block (%s) > chain head (%s), waiting",
+                        last_checked_block,
+                        latest_block,
                     )
 
-            process_token_transfers(token_names, accounts, start, end)
+                while last_checked_block < target_block:
+                    start = last_checked_block + 1
+                    end = min(last_checked_block + batch_size, target_block)
+                    logger.warning("Scanning blocks %s - %s", start, end)
 
-            last_checked_block = end
-            _save_last_block(app, end)
+                    blocks = _get_scan_blocks(start, end)
+                    transfers = _get_transfer_logs(token_addresses, start, end)
+                    _validate_scan_batch(start, end, blocks, transfers, previous_hash)
+
+                    if end % int(config["VERIFICATION_RECHECK_EVERY_BLOCKS"]) <= end - start:
+                        try:
+                            recheck_manual_reviews()
+                        except Exception as exc:
+                            logger.warning("Manual review recheck failed: %s", exc)
+
+                    for block in blocks:
+                        block_txs = process_block(block, accounts, end)
+                        process_internal_transactions(block, accounts, token_addresses, block_txs)
+                    process_token_transfers(contracts, accounts, transfers, end)
+
+                    _save_last_block(app, end)
+                    previous_hash = blocks[-1]["hash"]
+                    last_checked_block = end
+        except RPCScanEndpointChanged as exc:
+            logger.warning("%s", exc)
 
         time.sleep(check_interval)
 

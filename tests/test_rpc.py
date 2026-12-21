@@ -14,6 +14,8 @@ from web3 import Web3
 
 from app.rpc import (
     FailoverHTTPProvider,
+    RPCRequestTooLarge,
+    RPCScanEndpointChanged,
     normalize_endpoints,
     parse_endpoints_env,
     verify_transfer,
@@ -33,6 +35,7 @@ class RPCStub:
     def __init__(self):
         self.mode = "ok"
         self.block_batch = False
+        self.max_log_range = None
         self.requests = []
         self.tx_payloads = {}  # txid -> dict with transaction/receipt fixtures
         self.head = 1000
@@ -73,6 +76,16 @@ class RPCStub:
                         result = hex(outer.head)
                     elif method == "eth_getBlockByNumber":
                         result = {"number": req["params"][0], "transactions": []}
+                    elif method == "eth_getLogs":
+                        query = req["params"][0]
+                        size = int(query["toBlock"], 16) - int(query["fromBlock"], 16) + 1
+                        if outer.max_log_range is not None and size > outer.max_log_range:
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": req.get("id"),
+                                "error": {"code": -32602, "message": "maximum block range is 1"},
+                            }
+                        result = []
                     elif method == "eth_getTransactionByHash":
                         fixture = outer.tx_payloads.get(req["params"][0], {})
                         result = fixture.get("tx")
@@ -200,6 +213,36 @@ class TestFailover:
         limited.mode = "ratelimit"
         w3 = make_w3([(limited.url, "a"), (alive.url, "b")])
         assert w3.eth.chain_id == 1
+
+    def test_scan_splits_on_serving_endpoint_before_trying_another(self, stubs):
+        limited, backup = stubs(), stubs()
+        limited.max_log_range = 1
+        limited.block_batch = True
+        w3 = make_w3([(limited.url, "a"), (backup.url, "b")])
+        addresses = ["0x" + "1" * 40, "0x" + "2" * 40]
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == limited.head
+            with pytest.raises(RPCRequestTooLarge), w3.batch_requests() as batch:
+                batch.add(w3.eth.get_block(100, True))
+                batch.execute()
+            with pytest.raises(RPCRequestTooLarge):
+                w3.eth.get_logs({"fromBlock": 100, "toBlock": 101, "address": addresses})
+            assert w3.eth.get_logs({"fromBlock": 100, "toBlock": 100, "address": addresses}) == []
+        assert not backup.requests
+        assert limited.requests[-1]["params"][0]["address"] == addresses
+
+    def test_scan_discards_response_if_serving_endpoint_changes(self, stubs):
+        primary, backup = stubs(), stubs()
+        backup.head = 990
+        w3 = make_w3([(primary.url, "a"), (backup.url, "b")])
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == primary.head
+            primary.mode = "500"
+            with pytest.raises(RPCScanEndpointChanged):
+                w3.eth.get_logs({"fromBlock": 998, "toBlock": 998})
+        with w3.provider.consistent_scan():
+            assert w3.eth.block_number == backup.head
+        assert [request["method"] for request in backup.requests] == ["eth_getLogs", "eth_blockNumber"]
 
     def test_all_endpoints_down_raises_after_trying_all(self, stubs):
         one = stubs()

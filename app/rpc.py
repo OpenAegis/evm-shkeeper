@@ -22,6 +22,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 
 from eth_typing import URI
@@ -50,6 +51,43 @@ _RATE_LIMIT_MARKERS = (
 # after a successful broadcast would make a blind retry ambiguous — surface the
 # error to the caller (celery retry) instead of switching endpoints.
 _NO_FAILOVER_METHODS = frozenset({"eth_sendRawTransaction", "eth_sendTransaction"})
+
+
+class RPCRequestTooLarge(ValueError):
+    pass
+
+
+class RPCScanEndpointChanged(RuntimeError):
+    pass
+
+
+def _request_size_error(method, error):
+    message = str(error.get("message", "")).lower()
+    if method == "__batch__":
+        return "batch" in message and any(
+            word in message for word in ("limit", "too large", "too many", "maximum")
+        )
+    if method != "eth_getLogs":
+        return False
+    return (
+        (error.get("code") == -32005 and message == "limit exceeded")
+        or any(phrase in message for phrase in (
+            "query returned more", "too many results", "too many logs",
+            "response size exceeded", "response too large", "log response size",
+        ))
+        or ("block range" in message and any(
+            word in message for word in ("limit", "exceed", "too wide", "too large", "maximum")
+        ))
+    )
+
+
+def _can_split_scan_request(method, request_data):
+    if method == "__batch__":
+        return True
+    if method == "eth_getLogs":
+        query = json.loads(request_data)["params"][0]
+        return query.get("fromBlock") != query.get("toBlock")
+    return False
 
 
 class EndpointState:
@@ -133,7 +171,18 @@ class FailoverHTTPProvider(HTTPProvider):
         self._registry = registry
         self.cooldown_seconds = float(cooldown_seconds)
         self.operator_distinct = operator_distinct
+        self._scan = threading.local()
         super().__init__(endpoint_uri=endpoints[0][0], **kwargs)
+
+    @contextmanager
+    def consistent_scan(self):
+        self._scan.active = True
+        self._scan.endpoint = None
+        try:
+            yield
+        finally:
+            self._scan.active = False
+            self._scan.endpoint = None
 
     # ── endpoint selection ─────────────────────────────────────────────
 
@@ -199,27 +248,23 @@ class FailoverHTTPProvider(HTTPProvider):
     # ── transport with failover ────────────────────────────────────────
 
     @staticmethod
-    def _is_rate_limit_payload(raw):
+    def _response_errors(raw):
         try:
             payload = json.loads(raw)
         except (ValueError, TypeError):
-            return False
+            return ()
         items = payload if isinstance(payload, list) else [payload]
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            error = item.get("error")
-            if not error:
-                continue
-            message = str(error.get("message", "")).lower()
-            if any(marker in message for marker in _RATE_LIMIT_MARKERS):
-                return True
-        return False
+        return [item["error"] for item in items
+                if isinstance(item, dict) and isinstance(item.get("error"), dict)]
 
     def _post_with_failover(self, method, request_data):
         allow_failover = method not in _NO_FAILOVER_METHODS
         states = self._ordered_states()
+        scan_endpoint = getattr(self._scan, "endpoint", None)
+        if scan_endpoint in states:
+            states = [scan_endpoint] + [state for state in states if state is not scan_endpoint]
         last_error = None
+        size_error = None
         attempts = states if allow_failover else states[:1]
         for state in attempts:
             try:
@@ -227,16 +272,37 @@ class FailoverHTTPProvider(HTTPProvider):
                     URI(state.url), request_data, **self.get_request_kwargs()
                 )
             except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if (method == "__batch__" and status in (400, 413)) or (
+                    method == "eth_getLogs" and status == 413
+                ):
+                    size_error = RPCRequestTooLarge(f"{method} rejected with HTTP {status}")
+                    if state is scan_endpoint and _can_split_scan_request(method, request_data):
+                        raise size_error from exc
+                    continue
                 last_error = exc
                 self._mark_failure(state, f"{type(exc).__name__}: {exc}")
                 continue
-            if self._is_rate_limit_payload(raw):
+            errors = self._response_errors(raw)
+            if any(_request_size_error(method, error) for error in errors):
+                size_error = RPCRequestTooLarge(f"{method} exceeds an RPC provider limit")
+                if state is scan_endpoint and _can_split_scan_request(method, request_data):
+                    raise size_error
+                continue
+            if any(marker in str(error.get("message", "")).lower()
+                   for error in errors for marker in _RATE_LIMIT_MARKERS):
                 last_error = ValueError("rate limited by endpoint")
                 self._mark_failure(state, "rate-limit RPC error")
                 continue
             self._mark_success(state)
             self.endpoint_uri = URI(state.url)
+            if getattr(self._scan, "active", False):
+                if scan_endpoint is not None and state is not scan_endpoint:
+                    raise RPCScanEndpointChanged("RPC endpoint changed during scan; re-read the chain head")
+                self._scan.endpoint = state
             return raw
+        if size_error is not None:
+            raise size_error
         raise last_error if last_error is not None else ConnectionError(
             "no RPC endpoints configured"
         )
@@ -245,8 +311,6 @@ class FailoverHTTPProvider(HTTPProvider):
         return self._post_with_failover(str(method), request_data)
 
     def make_batch_request(self, batch_requests):
-        # Endpoint rejection of a batch (HTTP 400/413/429, timeout, 5xx) must
-        # fail over as a unit — partial batches are never split.
         self.logger.debug(
             "Making batch request HTTP, uri: `%s`", self.endpoint_uri
         )
