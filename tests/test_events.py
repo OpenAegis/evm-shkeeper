@@ -444,6 +444,21 @@ def test_scanner_retries_from_saved_cursor_after_partial_logs(scan_env):
         assert seen[-2:] == [(4, 6), (7, 7)]
 
 
+@pytest.mark.parametrize("cursor", [97, 99])
+def test_scanner_retries_pending_notifications_on_irreducible_log_error(scan_env, cursor):
+    events.w3.eth.get_logs.side_effect = RPCRequestTooLarge
+    with (
+        patch.object(events, "chain_head", return_value=cursor + 3),
+        patch.object(events, "_get_scan_blocks", return_value=[_scan_block(cursor + 1)]),
+        patch.object(events, "retry_pending_notifications") as retry,
+        patch.object(events, "_save_last_block") as save,
+    ):
+        with pytest.raises(RPCRequestTooLarge):
+            log_loop(cursor, 6)
+        retry.assert_called_once_with()
+        save.assert_not_called()
+
+
 def test_scanner_rereads_head_after_switching_sources(scan_env):
     events.time.sleep.side_effect = [None, None, InterruptedError]
     events.w3.eth.get_block.return_value = _scan_block(4)

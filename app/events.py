@@ -306,6 +306,13 @@ def retry_pending_notifications(batch: int = 20) -> int:
     return retried
 
 
+def _retry_pending_scan_notifications():
+    try:
+        retry_pending_notifications()
+    except Exception as exc:
+        logger.warning("Pending notification retry failed: %s", scrub_text(exc))
+
+
 def _should_drain(sender: str, recipient: str, accounts: set, ref_block: int) -> bool:
     return (
         recipient in accounts
@@ -832,10 +839,7 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
                                 recheck_manual_reviews()
                             except Exception as exc:
                                 logger.warning("Manual review recheck failed: %s", scrub_text(exc))
-                            try:
-                                retry_pending_notifications()
-                            except Exception as exc:
-                                logger.warning("Pending notification retry failed: %s", scrub_text(exc))
+                            _retry_pending_scan_notifications()
 
                         for block in blocks:
                             block_txs = process_block(block, accounts, end)
@@ -845,7 +849,10 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
                         previous_hash = _block_hash_text(blocks[-1]["hash"])
                         _save_last_block(app, end, previous_hash)
                         last_checked_block = end
-        except RPCScanEndpointChanged as exc:
+        except Exception as exc:
+            _retry_pending_scan_notifications()
+            if not isinstance(exc, RPCScanEndpointChanged):
+                raise
             logger.warning("%s", exc)
 
         time.sleep(check_interval)
