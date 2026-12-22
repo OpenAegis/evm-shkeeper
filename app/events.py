@@ -858,6 +858,10 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
             if last_block_hash is not None:
                 _save_last_block_hash(app, end, last_block_hash)
 
+            # 节流：避免连续批请求压爆 RPC 限额（QuickNode 20/s），
+            # 每批后短暂休眠，让限流恢复。
+            time.sleep(0.5)
+
         time.sleep(check_interval)
 
 

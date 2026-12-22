@@ -77,9 +77,14 @@ _RATE_LIMIT_MARKERS = (
     "rate limit",
     "too many requests",
     "limit exceeded",
+    "limit reached",
+    "request limit",
+    "rate limit reached",
     "request limited",
     "calls limited",
     "exceed",
+    "throttle",
+    "quota",
 )
 
 # Methods whose re-submission on a different endpoint could have side effects.
@@ -249,10 +254,25 @@ class FailoverHTTPProvider(HTTPProvider):
         for item in items:
             if not isinstance(item, dict):
                 continue
+            # JSON-RPC error object: {"error": {"code": ..., "message": ...}}
             error = item.get("error")
-            if not error:
-                continue
-            message = str(error.get("message", "")).lower()
+            if isinstance(error, dict):
+                message = str(error.get("message", "")).lower()
+                code = error.get("code")
+                if any(marker in message for marker in _RATE_LIMIT_MARKERS):
+                    return True
+                # Common rate-limit RPC error codes
+                if code in (-32005, -32007, -32016, -32000):
+                    return True
+            # Top-level error response: {"code": ..., "message": ...}
+            code = item.get("code")
+            message = str(item.get("message", "")).lower()
+            if isinstance(code, int) and code < 0:
+                if any(marker in message for marker in _RATE_LIMIT_MARKERS):
+                    return True
+                if code in (-32005, -32007, -32016, -32000):
+                    return True
+            # fallback: any marker in message
             if any(marker in message for marker in _RATE_LIMIT_MARKERS):
                 return True
         return False
