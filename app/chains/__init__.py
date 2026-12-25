@@ -1,6 +1,6 @@
-from . import arbitrum, avalanche, bnb, ethereum, optimism, polygon
+from . import arbitrum, avalanche, base, bnb, ethereum, optimism, polygon
 
-_CHAIN_MODULES = (ethereum, arbitrum, optimism, bnb, polygon, avalanche)
+_CHAIN_MODULES = (ethereum, arbitrum, optimism, bnb, polygon, avalanche, base)
 
 SUPPORTED_COINS = tuple(module.COIN for module in _CHAIN_MODULES)
 

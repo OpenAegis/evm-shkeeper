@@ -10,6 +10,7 @@ def test_supported_coins():
         "BNB",
         "MATIC",
         "AVAX",
+        "BASEETH",
     )
 
 
