@@ -83,3 +83,37 @@ def test_non_invoice_address_requests(payload):
 def test_reject_malformed_invoice_references(reference):
     with pytest.raises(ValueError, match="Invalid"):
         request_plan("bnb", {"external_id": reference}, {})
+
+
+def test_reservation_retries_and_conflicts(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import create_engine
+
+    from app.services.invoice_reservation import reservations, reserve_invoice
+
+    engine = create_engine(f"sqlite:///{tmp_path}/reservations.db")
+    reservations.create(engine)
+
+    def reserve(ref, destination=ADDRESS, asset=ASSET):
+        return reserve_invoice(
+            engine, "base", {"external_id": ref}, namespace="merchant",
+            asset=asset, factory=FACTORY, treasury=TREASURY,
+            runtime_hash=Web3.keccak(b"factory"),
+            providers={k: rpc(8453, destination) for k in ("a", "b")},
+        )
+
+    assert reserve("pool-USDT-1") is None
+    with ThreadPoolExecutor(2) as workers:
+        first, second = workers.map(reserve, ["inv-1", "inv-1"])
+    assert first == second
+    with pytest.raises(ValueError, match="reservation conflict"):
+        reserve("inv-2")
+    with pytest.raises(ValueError, match="reservation conflict"):
+        reserve("inv-1", "0x" + "5" * 40)
+    with pytest.raises(ValueError, match="reservation conflict"):
+        reserve("inv-1", asset="0x" + "6" * 40)
+    assert reserve("inv-1") == first
+    with engine.connect() as conn:
+        assert conn.execute(reservations.select()).one().address == ADDRESS
+    engine.dispose()
