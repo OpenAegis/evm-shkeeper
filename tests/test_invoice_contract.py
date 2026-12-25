@@ -45,3 +45,41 @@ def test_network(chain):
 def test_reject(chain, sources):
     with pytest.raises(ValueError):
         prepare(chain, sources)
+
+
+def request_plan(chain, payload, providers):
+    from app.services.invoice_contract import prepare_invoice_request
+
+    return prepare_invoice_request(
+        chain, payload, namespace="merchant", asset=ASSET, factory=FACTORY,
+        treasury=TREASURY, runtime_hash=Web3.keccak(b"factory"), providers=providers,
+    )
+
+
+@pytest.mark.parametrize("chain", ["bnb", "polygon", "optimism", "arbitrum", "avalanche", "base"])
+def test_forwarded_invoice(chain):
+    def sources():
+        return {n: rpc(CHAIN_IDS[chain]) for n in ("first", "second")}
+    body = {"external_id": "inv-42", "factory": ADDRESS, "chain": "ethereum"}
+    assert request_plan(chain, body, sources()) == prepare(chain, sources(), "inv-42")
+    with pytest.raises(ValueError):
+        request_plan(chain, body, {})
+
+
+@pytest.mark.parametrize("chain", ["ethereum", "tron", "ton", "unknown"])
+def test_unaffected_networks(chain):
+    assert request_plan(chain, {"external_id": "inv-42"}, {}) is None
+
+
+@pytest.mark.parametrize("payload", [
+    None, {}, {"external_id": "dep-1-USDT"}, {"external_id": "pool-BNB-1"},
+    {"external_id": "other"},
+])
+def test_non_invoice_address_requests(payload):
+    assert request_plan("bnb", payload, {}) is None
+
+
+@pytest.mark.parametrize("reference", ["inv-0", "inv-01", "inv-1\\n", "inv-", 42])
+def test_reject_malformed_invoice_references(reference):
+    with pytest.raises(ValueError, match="Invalid"):
+        request_plan("bnb", {"external_id": reference}, {})

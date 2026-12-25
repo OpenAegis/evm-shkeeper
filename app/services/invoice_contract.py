@@ -1,4 +1,5 @@
 """Read-only invoice preparation. No keys, transaction broadcast or wallet fallback."""
+import re
 from dataclasses import dataclass
 
 from eth_abi import encode
@@ -61,3 +62,28 @@ def prepare_invoice(chain, namespace, invoice_id, asset, factory, treasury,
         ["bytes32", "address"], [order, asset]
     )
     return Collection(order, addresses.pop(), factory, data)
+
+
+def prepare_invoice_request(chain, payload, *, namespace, asset, factory, treasury,
+                            runtime_hash, providers, required=2):
+    """Only invoice references on supported chains enter contract preparation.
+
+    None means keep the current address flow. A failed contract check must
+    propagate, never silently allocate a different wallet for an invoice.
+    All network and contract parameters come from the caller, not the body.
+    """
+    if chain not in CHAIN_IDS or payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise ValueError("Expected an address request object")
+    reference = payload.get("external_id")
+    if reference is None:
+        return None
+    if not isinstance(reference, str):
+        raise ValueError("Invalid external_id")
+    if not reference.startswith("inv-"):
+        return None
+    if not re.fullmatch(r"inv-[1-9][0-9]*", reference):
+        raise ValueError("Invalid invoice reference")
+    return prepare_invoice(chain, namespace, reference, asset, factory, treasury,
+                           runtime_hash, providers, required)
