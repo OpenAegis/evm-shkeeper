@@ -72,6 +72,8 @@ class RPCStub:
                         result = CHAIN_ID_HEX
                     elif method == "eth_blockNumber":
                         result = hex(outer.head)
+                    elif method == "eth_getLogs":
+                        result = []
                     elif method == "eth_getBlockByNumber":
                         result = {"number": req["params"][0], "transactions": []}
                     elif method == "eth_getTransactionByHash":

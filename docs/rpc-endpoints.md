@@ -199,3 +199,36 @@ same multi-source treatment with authoritative backups (TronGrid
 `https://tron-evm-rpc.publicnode.com` for the JSON-RPC interface). Config-level
 backup plan documented here per ops request; implementation belongs to the
 tron-shkeeper repository.
+
+## Managing scanner priority from SHKeeper
+
+Use one listener per chain and network. Enable the compatible wallet service
+and listener before the shkeeper.io management UI. The existing create_all
+step creates the additional RpcPolicy table. Configure a matching managed
+RPC_POLICY_KEY on both services over a private encrypted service network.
+The internal GET/POST /<coin>/rpc-policy endpoint requires both the existing
+wallet service Basic authentication and this key. With no key, management
+is disabled and a newly started listener keeps the existing environment
+configuration. Do not expose this endpoint publicly.
+
+The UI reads the current network's PUBLIC_ENDPOINTS catalog and verification
+minimum. Saving a public order **replaces** the scanner and transfer verifier's
+environment list, including private sources. It does not change payout RPCs.
+An empty selection via Restore environment defaults reloads the startup
+configuration (FULLNODE_URLS or the legacy primary plus public fallback).
+A stale revision or changed catalog requires refresh and review.
+
+Each operator label counts once. Two URLs from a single operator are one
+vote. Different hostnames, brands and resellers may share upstream nodes.
+When configuring private endpoints use the same explicit url|operator label
+for common infrastructure, and review upstream ownership before treating
+labels as independent. The software cannot prove their independence.
+
+The listener probes a proposed order between batches without moving the
+cursor. Failure retains the in-memory client and permits a later retry.
+A healthy backup stays preferred until it fails. Applied revision and time
+are the last listener acknowledgement, not a live health check or the identity
+of the endpoint currently serving requests. After a restart verify a fresh
+acknowledgement. For rollback restore the environment defaults and verify
+that revision, then roll back the UI followed by the wallet service. Keep
+the additive table. Removing the key does not delete the saved selection.

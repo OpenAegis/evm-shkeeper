@@ -67,3 +67,18 @@ class TxNotifications(db.Model):
     status = db.Column(db.String(10))
     claimed_at = db.Column(db.DateTime)
     __table_args__ = (db.UniqueConstraint("symbol", "txid"),)
+
+
+class RpcPolicy(db.Model):
+    """One scanner policy per deployment chain/network. Never store RPC URLs."""
+
+    coin = db.Column(db.String(32), primary_key=True)
+    network = db.Column(db.String(64), primary_key=True)
+    revision = db.Column(db.Integer, nullable=False)
+    catalog = db.Column(db.String(64), nullable=False)
+    selection = db.Column(db.Text, nullable=False)
+    applied_revision = db.Column(db.Integer)
+    applied_selection = db.Column(db.Text)
+    applied_catalog = db.Column(db.String(64))
+    applied_at = db.Column(db.DateTime)
+    failed = db.Column(db.Boolean, nullable=False, default=False)

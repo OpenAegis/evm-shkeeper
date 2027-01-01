@@ -39,4 +39,4 @@ def handle_exception(e):
     return {"status": "error", "msg": str(e)}
 
 
-from . import payout, views, metrics  # noqa: E402,F401
+from . import rpc_policy, payout, views, metrics  # noqa: E402,F401

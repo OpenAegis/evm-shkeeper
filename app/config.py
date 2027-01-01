@@ -146,6 +146,7 @@ config = {
     "UPDATE_TOKEN_BALANCES_EVERY_SECONDS": int(
         os.environ.get("UPDATE_TOKEN_BALANCES_EVERY_SECONDS", 3600)
     ),
+    "RPC_POLICY_KEY": os.environ.get("RPC_POLICY_KEY", ""),
     "API_USERNAME": detect_api_username(_chain),
     "API_PASSWORD": detect_api_password(_chain),
     "SHKEEPER_KEY": os.environ.get("SHKEEPER_BACKEND_KEY", "shkeeper"),

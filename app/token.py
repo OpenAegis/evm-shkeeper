@@ -19,7 +19,7 @@ from .models import Accounts, Wallets, db
 from .rpc import FailoverHTTPProvider
 
 
-def make_provider(url=None, timeout=None):
+def make_provider(url=None, timeout=None, *, endpoints=None):
     """Build a Web3 instance backed by the failover multi-endpoint provider.
 
     ``url`` keeps backwards compatibility with callers/tests that pass a
@@ -29,7 +29,7 @@ def make_provider(url=None, timeout=None):
     timeout = timeout or int(config["FULLNODE_TIMEOUT"])
     if url is not None:
         endpoints = [(url, url)]
-    else:
+    elif endpoints is None:
         endpoints = config.get("FULLNODE_ENDPOINTS") or [
             (config["FULLNODE_URL"], config["FULLNODE_URL"])
         ]
@@ -494,7 +494,7 @@ class Coin:
 class Token:
     w3 = make_provider()
 
-    def __init__(self, symbol, init=True, contract_entry=None):
+    def __init__(self, symbol, init=True, contract_entry=None, provider=None):
         self.symbol = symbol
         if contract_entry is None:
             self.contract_address = get_contract_address(symbol)
@@ -503,7 +503,7 @@ class Token:
             self.contract_address = contract_entry["contract_address"]
             self.abi = contract_entry["abi"]
         self.fullnode = config["FULLNODE_URL"]
-        self.provider = make_provider()
+        self.provider = provider if provider is not None else make_provider()
         self.contract = self.provider.eth.contract(
             address=self.contract_address, abi=self.abi
         )

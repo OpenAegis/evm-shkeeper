@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from datetime import datetime, timedelta
@@ -6,6 +7,7 @@ import ahocorasick
 import requests as rq
 from sqlalchemy.exc import IntegrityError
 
+from . import rpc_policy
 from .config import config
 from .logging import logger
 from .models import ManualReview, Settings, TxNotifications, db
@@ -29,6 +31,47 @@ def normalize_tx_hash(value):
 
 
 w3 = make_provider()
+
+
+_scanner_endpoints = None
+_loaded_policy = None
+
+
+def refresh_scanner_policy():
+    """Only the listener installs policies, never a request or payout worker."""
+    if not config.get("RPC_POLICY_KEY", "").strip():
+        return False
+    try:
+        info = rpc_policy.catalog()
+        row = rpc_policy.read_row(info)
+        if not row:
+            return False
+        version = info["catalog"], row["revision"]
+        if (version == _loaded_policy and row["catalog"] == info["catalog"]
+                and row["applied_revision"] == row["revision"] and not row["failed"]):
+            return False
+        try:
+            if row["catalog"] != info["catalog"]:
+                raise ValueError
+            endpoints = rpc_policy.resolve(info, json.loads(row["selection"]))
+            candidate = make_provider(endpoints=endpoints)
+            # Keep the last working client if no candidate answers. Never move
+            # the persisted cursor to the block returned by this probe.
+            chain_head(candidate)
+        except Exception:
+            if not row["failed"]:
+                rpc_policy.acknowledge(info, row)
+                logger.warning("Scanner RPC selection unavailable; retaining previous sources")
+            return False
+
+        def install():
+            global w3, _scanner_endpoints, _loaded_policy
+            w3, _scanner_endpoints, _loaded_policy = candidate, endpoints, version
+
+        return rpc_policy.acknowledge(info, row, install)
+    except Exception:
+        logger.warning("Cannot refresh scanner RPC policy; retaining current sources")
+        return False
 
 
 def _network_key() -> str:
@@ -332,7 +375,7 @@ def _effective_min_confirmations() -> int:
 
 def _verification_kwargs():
     return {
-        "endpoints": config["FULLNODE_ENDPOINTS"],
+        "endpoints": _scanner_endpoints or config["FULLNODE_ENDPOINTS"],
         "timeout": int(config["VERIFICATION_TIMEOUT"]),
         "min_operators": int(config["VERIFICATION_MIN_OPERATORS"]),
         "min_confirmations": _effective_min_confirmations(),
@@ -629,7 +672,7 @@ def process_token_transfers(
 
     for token_name in token_names:
         for contract_entry in iter_token_contracts(token_name):
-            token_instance = Token(token_name, contract_entry=contract_entry)
+            token_instance = Token(token_name, contract_entry=contract_entry, provider=w3 if _scanner_endpoints else None)
             transfers = token_instance.get_all_transfers(start_block, end_block)
 
             for transaction in transfers:
@@ -785,6 +828,7 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
     scan_lag = _effective_min_confirmations()
 
     while True:
+        refresh_scanner_policy()
         last_checked_block = detect_and_rollback_reorg(app, last_checked_block)
         latest_block = chain_head(w3)
         target_block = max(0, latest_block - scan_lag)
@@ -810,7 +854,12 @@ def log_loop(last_checked_block: int, check_interval: int) -> None:
             time.sleep(check_interval)
             continue
 
+        first_batch = True
         while last_checked_block < target_block:
+            if not first_batch and refresh_scanner_policy():
+                # Recheck reorg and target height on the new source.
+                break
+            first_batch = False
             start = last_checked_block + 1
             end = min(last_checked_block + batch_size, target_block)
 
@@ -874,6 +923,7 @@ def events_listener() -> None:
     app.app_context().push()
 
     while True:
+        refresh_scanner_policy()
         if not get_all_accounts():
             logger.warning("No accounts yet — waiting 60 s before scanning")
             time.sleep(60)
