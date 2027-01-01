@@ -7,7 +7,7 @@ holds a list of JSON-RPC endpoints (``(url, operator)`` pairs). On transport
 failures — connect/timeout errors, HTTP 429/5xx/400 (incl. batch 400) and
 rate-limit RPC errors — the request is transparently retried on the next
 endpoint. Failed endpoints enter a cooldown; after it expires they become
-candidates again, so a recovered endpoint is used once more.
+eligible again. A healthy preferred source stays preferred until failure.
 
 Verification
 ------------
@@ -82,7 +82,8 @@ _RATE_LIMIT_MARKERS = (
     "rate limit reached",
     "request limited",
     "calls limited",
-    "exceed",
+    "rate exceeded",
+    "requests exceeded",
     "throttle",
     "quota",
 )
@@ -262,7 +263,7 @@ class FailoverHTTPProvider(HTTPProvider):
                 if any(marker in message for marker in _RATE_LIMIT_MARKERS):
                     return True
                 # Common rate-limit RPC error codes
-                if code in (-32005, -32007, -32016, -32000):
+                if code in (-32005, -32007, -32016):
                     return True
             # Top-level error response: {"code": ..., "message": ...}
             code = item.get("code")
@@ -270,7 +271,7 @@ class FailoverHTTPProvider(HTTPProvider):
             if isinstance(code, int) and code < 0:
                 if any(marker in message for marker in _RATE_LIMIT_MARKERS):
                     return True
-                if code in (-32005, -32007, -32016, -32000):
+                if code in (-32005, -32007, -32016):
                     return True
             # fallback: any marker in message
             if any(marker in message for marker in _RATE_LIMIT_MARKERS):
